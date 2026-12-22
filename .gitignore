@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+.next/
+dist/
+out/
+coverage/
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.local
+.env*.local
+*.pem
+*.key
+
+# Local SQLite database (auto-seeded on startup)
+*.db
+*.db-wal
+*.db-shm
+backend/data/*.db
+backend/data/*.db-wal
+backend/data/*.db-shm
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db

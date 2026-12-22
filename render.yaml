@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: twiggy-genie-backend
+    runtime: node
+    rootDir: .
+    buildCommand: cd backend && npm ci --include=dev
+    startCommand: cd backend && npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 22.14.0
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ORDER_STEP_SECONDS
+        value: "12"
+      - key: FRONTEND_ORIGIN
+        value: "*"
+      # Optional live LLM providers (configure in Render Dashboard; never commit values)
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: llama-3.3-70b-versatile

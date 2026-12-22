@@ -1,0 +1,229 @@
+import { createHash } from "node:crypto";
+import { CONFIG } from "../config";
+import { getDb } from "../db";
+import type { CartItem, CartSummary, UserProfile } from "../types";
+import { calculateEtaMinutes } from "../utils/geo";
+import { getDishWithRestaurant } from "./catalogService";
+import {
+  checkDishSafety,
+  GuardrailError,
+  isHighValueOrder,
+} from "./guardrails";
+
+interface CartRow {
+  dish_id: string;
+  quantity: number;
+}
+
+export function computeCartHash(items: CartItem[]): string {
+  const canonical = items
+    .map((i) => ({
+      dish_id: i.dish_id,
+      quantity: i.quantity,
+      unit_price: i.unit_price,
+    }))
+    .sort((a, b) => a.dish_id.localeCompare(b.dish_id));
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+export function getCart(user: UserProfile): CartSummary {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      "SELECT dish_id, quantity FROM cart_items WHERE user_id = ? ORDER BY added_at ASC"
+    )
+    .all(user.id) as unknown as CartRow[];
+
+  const items: CartItem[] = [];
+  const restMap = new Map<string, { id: string; name: string; is_open: boolean }>();
+  const warnings: string[] = [];
+
+  for (const row of rows) {
+    const entry = getDishWithRestaurant(row.dish_id);
+    if (!entry) continue;
+    const { dish, restaurant } = entry;
+    const eta = calculateEtaMinutes(
+      dish.prep_minutes,
+      restaurant.lat,
+      restaurant.lng,
+      user.lat,
+      user.lng
+    );
+
+    const safety = checkDishSafety(user, dish, restaurant);
+    if (!safety.allowed) {
+      for (const v of safety.violations) {
+        warnings.push(v.message);
+      }
+    }
+
+    restMap.set(restaurant.id, {
+      id: restaurant.id,
+      name: restaurant.name,
+      is_open: restaurant.is_open,
+    });
+
+    items.push({
+      dish_id: dish.id,
+      restaurant_id: restaurant.id,
+      restaurant_name: restaurant.name,
+      restaurant_is_open: restaurant.is_open,
+      dish_name: dish.name,
+      veg_type: dish.veg_type,
+      jain_friendly: dish.jain_friendly,
+      spice_level: dish.spice_level,
+      allergens: dish.allergens,
+      unit_price: dish.price,
+      quantity: row.quantity,
+      line_total: Math.round(dish.price * row.quantity * 100) / 100,
+      prep_minutes: dish.prep_minutes,
+      eta_minutes: eta.eta_minutes,
+    });
+  }
+
+  const subtotal = Math.round(
+    items.reduce((sum, i) => sum + i.line_total, 0) * 100
+  ) / 100;
+  const tax = items.length > 0 ? Math.round(subtotal * CONFIG.TAX_RATE * 100) / 100 : 0;
+  const deliveryFee =
+    items.length === 0
+      ? 0
+      : subtotal >= CONFIG.FREE_DELIVERY_ABOVE
+      ? 0
+      : CONFIG.DELIVERY_FEE;
+  const total = Math.round((subtotal + tax + deliveryFee) * 100) / 100;
+  const etaMinutes =
+    items.length > 0 ? Math.max(...items.map((i) => i.eta_minutes)) : 0;
+  const itemCount = items.reduce((s, i) => s + i.quantity, 0);
+  const highValue = isHighValueOrder(total);
+  const exceedsBudget = user.budget > 0 && total > user.budget;
+
+  if (highValue) {
+    warnings.push(
+      `High-value order: total ₹${total} exceeds ₹${CONFIG.HIGH_VALUE_THRESHOLD}. Explicit re-confirmation is required before placing this order.`
+    );
+  } else if (exceedsBudget) {
+    warnings.push(
+      `Budget notice: total ₹${total} exceeds your default budget of ₹${user.budget}.`
+    );
+  }
+
+  return {
+    user_id: user.id,
+    items,
+    item_count: itemCount,
+    subtotal,
+    tax,
+    delivery_fee: deliveryFee,
+    total,
+    eta_minutes: etaMinutes,
+    restaurants: Array.from(restMap.values()),
+    warnings,
+    requires_high_value_confirmation: highValue,
+    exceeds_budget: exceedsBudget,
+  };
+}
+
+export function addToCart(
+  user: UserProfile,
+  dishId: string,
+  quantity = 1
+): CartSummary {
+  const qty = Math.floor(Number(quantity));
+  if (!Number.isFinite(qty) || qty < 1 || qty > 50) {
+    throw Object.assign(new Error("Quantity must be between 1 and 50"), {
+      status: 400,
+    });
+  }
+
+  const entry = getDishWithRestaurant(dishId);
+  if (!entry) {
+    throw Object.assign(new Error(`Dish "${dishId}" not found`), {
+      status: 404,
+    });
+  }
+
+  // HARD GUARDRAIL IN CODE: block closed restaurants, diet violations, allergen violations
+  const safety = checkDishSafety(user, entry.dish, entry.restaurant);
+  if (!safety.allowed) {
+    throw new GuardrailError(safety.violations, 400);
+  }
+
+  const db = getDb();
+  const existing = db
+    .prepare("SELECT quantity FROM cart_items WHERE user_id = ? AND dish_id = ?")
+    .get(user.id, entry.dish.id) as unknown as { quantity: number } | undefined;
+
+  const newQty = (existing?.quantity ?? 0) + qty;
+  if (newQty > 50) {
+    throw Object.assign(new Error("Maximum 50 units per dish in cart"), {
+      status: 400,
+    });
+  }
+
+  db.prepare(`
+    INSERT INTO cart_items (user_id, dish_id, quantity, added_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(user_id, dish_id) DO UPDATE SET quantity = excluded.quantity
+  `).run(user.id, entry.dish.id, newQty, new Date().toISOString());
+
+  return getCart(user);
+}
+
+export function updateCartQuantity(
+  user: UserProfile,
+  dishId: string,
+  quantity: number
+): CartSummary {
+  const qty = Math.floor(Number(quantity));
+  if (!Number.isFinite(qty) || qty < 0 || qty > 50) {
+    throw Object.assign(new Error("Quantity must be between 0 and 50"), {
+      status: 400,
+    });
+  }
+
+  const db = getDb();
+  const canonicalId = dishId.toUpperCase();
+  if (qty === 0) {
+    db.prepare("DELETE FROM cart_items WHERE user_id = ? AND UPPER(dish_id) = ?").run(
+      user.id,
+      canonicalId
+    );
+    return getCart(user);
+  }
+
+  const entry = getDishWithRestaurant(canonicalId);
+  if (!entry) {
+    throw Object.assign(new Error(`Dish "${dishId}" not found`), {
+      status: 404,
+    });
+  }
+
+  const safety = checkDishSafety(user, entry.dish, entry.restaurant);
+  if (!safety.allowed) {
+    throw new GuardrailError(safety.violations, 400);
+  }
+
+  db.prepare(`
+    INSERT INTO cart_items (user_id, dish_id, quantity, added_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(user_id, dish_id) DO UPDATE SET quantity = excluded.quantity
+  `).run(user.id, entry.dish.id, qty, new Date().toISOString());
+
+  return getCart(user);
+}
+
+export function removeFromCart(user: UserProfile, dishId: string): CartSummary {
+  const db = getDb();
+  db.prepare("DELETE FROM cart_items WHERE user_id = ? AND UPPER(dish_id) = UPPER(?)").run(
+    user.id,
+    dishId
+  );
+  return getCart(user);
+}
+
+export function clearCart(user: UserProfile): CartSummary {
+  const db = getDb();
+  db.prepare("DELETE FROM cart_items WHERE user_id = ?").run(user.id);
+  return getCart(user);
+}
