@@ -100,8 +100,9 @@ router.post(
         });
       }
       const status = (err as { status?: number }).status ?? 500;
+      const code = (err as { code?: string }).code;
       const message = err instanceof Error ? err.message : "Failed to import group order";
-      return res.status(status).json({ error: message });
+      return res.status(status).json(code ? { error: message, code } : { error: message });
     }
   }
 );

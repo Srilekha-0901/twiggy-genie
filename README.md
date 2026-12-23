@@ -115,9 +115,9 @@ Full report saved to `backend/evals/eval_results.json`. Evaluated on **all 40 in
 | Run | Provider / Model | Task Success | Constraint Violations | Avg Tool Calls | Avg Latency | Cost (USD) |
 |---|---|---|---|---|---|---|
 | Initial run | `fallback / deterministic-mcp-v1` | **38/40 (95.0%)** | 2 (5.0%) | 2.28 | 19 ms | $0.00000 |
-| **After fix** | **`fallback / deterministic-mcp-v1`** | **40/40 (100.0%)** | **0 (0.0%)** | **2.38** | **31 ms** | **$0.00000** |
+| **After fix** | **`fallback / deterministic-mcp-v1`** | **40/40 (100.0%)** | **0 (0.0%)** | **2.38** | **34 ms** | **$0.00000** |
 
-> **Honesty note:** No external LLM API key was configured in the local run environment, so the numbers above reflect the built-in `deterministic-mcp-v1` fallback engine executing the real MCP tool pipeline and SQLite guardrails end-to-end. Set `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY` in `backend/.env` and re-run `npm run eval` to benchmark any live LLM provider with token & cost reporting.
+> **Honesty note:** No external LLM API key was configured in the local run environment, so the numbers above reflect the built-in `deterministic-mcp-v1` fallback engine executing the real MCP tool pipeline and SQLite guardrails end-to-end. **Live LLM evaluation has not been performed yet.** Set `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY` in `backend/.env` and re-run `npm run eval` to benchmark any live LLM provider with token & cost reporting.
 
 ### What Failed in the Initial Eval & What We Changed
 - **Intents #13 & #27 (`"a dessert under 150"`):** `parseQuantity()` used an optional unit group (`\b(\d{1,2})\s*(?:plates?)?`), which matched `15` inside `150` and added **15× Fruit Custard / Gulab Jamun (₹1,500 > ₹150)**.  

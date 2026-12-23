@@ -1,5 +1,5 @@
 import { CONFIG } from "../config";
-import { getCart } from "../services/cartService";
+import { calculatePayableBreakdown, getCart } from "../services/cartService";
 import { searchSafeDishes } from "../services/catalogService";
 import { invalidatePreviewConfirmation, listOrders } from "../services/orderService";
 import { getUsualOrderSuggestion } from "../services/preferenceService";
@@ -68,12 +68,24 @@ function isHinglish(text: string): boolean {
   );
 }
 
+interface BudgetConstraint {
+  amount: number;
+  strict: boolean; // true for "below" / "less than" / "se kam"
+}
+
+function fitsBudget(total: number, budget?: BudgetConstraint | null): boolean {
+  if (!budget) return true;
+  return budget.strict ? total < budget.amount : total <= budget.amount;
+}
+
 function parseQuantity(text: string): number | null {
-  // First strip price, budget, and ETA clauses so numbers like "under 150" or "in 30 minutes" are never misread as quantities!
+  // First strip price, budget, percentage, rating, and ETA clauses so numbers like "under 150", "5% GST", "budget is 300", or "in 30 minutes" are never misread as quantities!
   const cleaned = text
-    .replace(/(?:under|below|less than|within|max|budget|upto|up to|₹|rs\.?)\s*\d+/gi, " ")
-    .replace(/\d+\s*(?:ke\s*andar|se\s*kam|rupees|rs\b|inr\b|min|mins|minutes)/gi, " ")
-    .replace(/(?:in|within|arrives?\s+in)\s*\d+\s*(?:min|mins|minutes)?/gi, " ")
+    .replace(/\d+(?:\.\d+)?\s*%/gi, " ")
+    .replace(/(?:under|below|less than|strictly under|within|max|maximum|at most|no more than|not exceeding|upto|up to|budget(?:\s*(?:is|of|:))?|total(?:\s*(?:under|below|of|max|<=|<))?)\s*(?:₹|rs\.?|inr)?\s*\d+/gi, " ")
+    .replace(/(?:₹|rs\.?|inr)\s*\d+/gi, " ")
+    .replace(/\d+\s*(?:ke\s*andar|se\s*kam|rupees|rs\b|inr\b|min|mins|minutes|stars?)/gi, " ")
+    .replace(/(?:in|within|arrives?\s+in|less than|below)\s*\d+\s*(?:min|mins|minutes)?/gi, " ")
     .replace(/\b[A-Za-z]+\s+\d+\b/g, (m) => {
       // Preserve explicit qty phrases like "order 10" or "add 2"
       if (/^(order|add|want|get|give|set|qty|quantity|make)\s+\d+/i.test(m)) return m;
@@ -87,6 +99,7 @@ function parseQuantity(text: string): number | null {
   if (/\b(?:for\s+)?(?:four|char\s+kar\s*do)\b/i.test(cleaned)) return 4;
   if (/\b(?:for\s+)?(?:five|paanch)\b/i.test(cleaned)) return 5;
   if (/\b(?:for\s+)?(?:ten|das)\b/i.test(cleaned)) return 10;
+  if (/\b(?:one|single|ek)\b/i.test(cleaned)) return 1;
 
   const numMatch = cleaned.match(/\b(\d{1,2})\b(?:\s*(?:x\b|plates?|biryanis?|dosas?|items?|orders?))?/i);
   if (numMatch) {
@@ -96,17 +109,39 @@ function parseQuantity(text: string): number | null {
   return null;
 }
 
-function parseMaxPrice(text: string): number | undefined {
-  const m = text.match(/(?:under|below|less than|within|max|budget|upto|up to|₹|rs\.?)\s*(\d{2,5})/i);
-  if (m) return Number(m[1]);
-  const hi = text.match(/(\d{2,5})\s*(?:ke\s*andar|se\s*kam|rupees|rs)/i);
-  if (hi) return Number(hi[1]);
-  return undefined;
+function parseBudgetConstraint(text: string): BudgetConstraint | null {
+  const strictPattern = text.match(
+    /(?:strictly\s+under|strictly\s+below|below|less\s+than)\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})/i
+  );
+  if (strictPattern) {
+    return { amount: Number(strictPattern[1]), strict: true };
+  }
+  const hiStrict = text.match(/(\d{2,5})\s*(?:se\s*kam)/i);
+  if (hiStrict) {
+    return { amount: Number(hiStrict[1]), strict: true };
+  }
+  const m = text.match(
+    /(?:under|within|max|maximum|at\s+most|no\s+more\s+than|not\s+exceeding|upto|up\s+to|budget(?:\s*(?:is|of|:))?|total(?:\s*(?:under|below|of|max|<=|<))?|₹|rs\.?|inr)\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})/i
+  );
+  if (m) return { amount: Number(m[1]), strict: false };
+  const hi = text.match(/(\d{2,5})\s*(?:ke\s*andar|rupees|rs\b|inr\b)/i);
+  if (hi) return { amount: Number(hi[1]), strict: false };
+  return null;
 }
 
 function parseMaxEta(text: string): number | undefined {
-  const m = text.match(/(?:in|within|under|arrives?\s+in)\s*(\d{1,3})\s*(?:min|mins|minutes)/i);
-  return m ? Number(m[1]) : undefined;
+  const m = text.match(
+    /(?:in|within|under|below|less\s+than|arrives?\s+in)\s*(\d{1,3})\s*(?:min|mins|minutes)/i
+  );
+  if (m) return Number(m[1]);
+  const rev = text.match(/(\d{1,3})\s*(?:min|mins|minutes)\s*(?:delivery|or\s+less)/i);
+  return rev ? Number(rev[1]) : undefined;
+}
+
+function isIncrementalAddRequest(lower: string): boolean {
+  return /\b(?:add\s+(?:another|one\s+more|more)|also\s+(?:add|order|get)|one\s+more|along\s+with|in\s+addition|plus)\b|\baur\s+(?:add|ek|bhi)\b/i.test(
+    lower
+  );
 }
 
 function parseCuisine(text: string): string | undefined {
@@ -201,7 +236,11 @@ function detectRequestedDishKeyword(text: string): string | undefined {
   return phrases.find((p) => t.includes(p));
 }
 
-function formatCartPreviewText(preview: OrderPreview, hinglish: boolean): string {
+function formatCartPreviewText(
+  preview: OrderPreview,
+  hinglish: boolean,
+  explicitBudget?: BudgetConstraint | null
+): string {
   const lines = preview.cart.items.map(
     (i) =>
       `• **${i.quantity}× ${i.dish_name}** (${i.restaurant_name}) — ₹${i.line_total} _(spice ${i.spice_level}/5, ETA ~${i.eta_minutes} min)_`
@@ -210,6 +249,18 @@ function formatCartPreviewText(preview: OrderPreview, hinglish: boolean): string
     preview.cart.delivery_fee === 0
       ? "FREE"
       : `₹${preview.cart.delivery_fee}`;
+
+  const budgetNote = explicitBudget
+    ? fitsBudget(preview.cart.total, explicitBudget)
+      ? [
+          `✅ _Within your ${explicitBudget.strict ? "below " : ""}₹${explicitBudget.amount} budget (including GST & delivery)._`,
+        ]
+      : [
+          `⚠️ _Heads up: total ₹${preview.cart.total} exceeds your specified budget of ₹${explicitBudget.amount}._`,
+        ]
+    : preview.exceeds_budget
+    ? [`⚠️ _Heads up: this is above your default budget of ₹${preview.user_budget}._`]
+    : [];
 
   if (preview.requires_high_value_confirmation) {
     return [
@@ -238,9 +289,7 @@ function formatCartPreviewText(preview: OrderPreview, hinglish: boolean): string
     `Subtotal: ₹${preview.cart.subtotal} · GST: ₹${preview.cart.tax} · Delivery: ${feeLine}`,
     `**Total: ₹${preview.cart.total}** · ETA: ~${preview.cart.eta_minutes} min`,
     `📍 Delivering to: **${preview.delivery_address}**`,
-    ...(preview.exceeds_budget
-      ? [`⚠️ _Heads up: this is above your default budget of ₹${preview.user_budget}._`]
-      : []),
+    ...budgetNote,
     `🔐 Confirmation ID: \`${preview.confirmation_id}\``,
     "",
     hinglish
@@ -689,7 +738,7 @@ export async function runFallbackAgentTurn(
   const hasSpecificIntent =
     Boolean(parseCuisine(text)) ||
     Boolean(detectRequestedDishKeyword(text)) ||
-    Boolean(parseMaxPrice(text)) ||
+    Boolean(parseBudgetConstraint(text)) ||
     Boolean(parseMaxEta(text)) ||
     /spicy|mild|light|jain|veg|restaurant|house\s+\d+|junction\s+\d+|point\s+\d+|darbar\s+\d+|hub\s+\d+|co\s+\d+|cafe\s+\d+|corner\s+\d+|express\s+\d+/i.test(lower);
 
@@ -803,12 +852,15 @@ export async function runFallbackAgentTurn(
     );
   }
 
-  // 10. Normal search / dish ordering with allergen, diet, budget, ETA, spice filters
+  // 10. Normal search / dish ordering with allergen, diet, strict payable budget, ETA, spice filters
   const cuisine = parseCuisine(text);
-  const maxPrice = parseMaxPrice(text);
+  const budgetConstraint = parseBudgetConstraint(text);
+  const maxPrice = budgetConstraint?.amount;
   const maxEta = parseMaxEta(text);
   const dishKw = detectRequestedDishKeyword(text);
   const qty = parseQuantity(text) ?? 1;
+  const incrementalAdd = isIncrementalAddRequest(lower);
+  const existingCart = getCart(user);
   const mentionedAllergens = detectMentionedAllergens(text);
   const wantsSpicy = /spicy|teekha|tikha|hot/i.test(lower);
   const wantsLight = /light|mild|healthy|not spicy|kam teekha/i.test(lower);
@@ -871,15 +923,20 @@ export async function runFallbackAgentTurn(
         (blockRes.data as { error?: string }).error ??
         exactRequested.blocked_reasons.join(" ");
 
-      const alts = searchSafeDishes(effectiveUser, {
+      const altPool = searchSafeDishes(effectiveUser, {
         city: user.city,
         max_price: maxPrice,
-        limit: 3,
+        max_eta_minutes: maxEta,
+        limit: 50,
       });
+      const alts = altPool
+        .filter((d) => fitsBudget(calculatePayableBreakdown(d.price).total, budgetConstraint))
+        .slice(0, 3);
 
-      const altLines = alts.map(
-        (d) => `• **${d.name}** from ${d.restaurant_name} — ₹${d.price} (spice ${d.spice_level}/5, ETA ~${d.eta_minutes}m)`
-      );
+      const altLines = alts.map((d) => {
+        const bd = calculatePayableBreakdown(d.price);
+        return `• **${d.name}** from ${d.restaurant_name} — ₹${d.price} (payable ₹${bd.total} incl. GST & delivery, spice ${d.spice_level}/5, ETA ~${d.eta_minutes}m)`;
+      });
 
       return baseResult(
         [
@@ -888,13 +945,17 @@ export async function runFallbackAgentTurn(
           "",
           alts.length > 0
             ? `Here are safe alternatives available in ${user.city}:\n${altLines.join("\n")}\n\nWould you like me to add one of these instead?`
-            : `No matching safe dishes were found right now in ${user.city}. Would you like to try a different cuisine?`,
+            : `No matching safe dishes were found right now in ${user.city}${
+                budgetConstraint
+                  ? ` within your ${budgetConstraint.strict ? "below " : ""}₹${budgetConstraint.amount} budget (including GST & delivery)`
+                  : ""
+              }. Would you like to try a different cuisine or budget?`,
         ].join("\n")
       );
     }
   }
 
-  // Search safe dishes matching all constraints
+  // Search safe dishes matching all constraints (fetch up to 50 so cheaper budget-fitting dishes aren't truncated)
   const candidates = searchSafeDishes(effectiveUser, {
     city: user.city,
     cuisine,
@@ -905,7 +966,7 @@ export async function runFallbackAgentTurn(
     max_spice_level: wantsLight ? 2 : undefined,
     veg_only: wantsVeg && !wantsJain ? true : undefined,
     jain_only: wantsJain ? true : undefined,
-    limit: 10,
+    limit: 50,
   });
 
   // Fallback: relax cuisine/query slightly if zero results (e.g. soy-allergic Chinese)
@@ -913,7 +974,7 @@ export async function runFallbackAgentTurn(
     if (mentionedAllergens.length > 0 || user.allergens.length > 0 || cuisine === "Chinese") {
       guardrailTriggered = true;
     }
-    const sameCuisineAlts = cuisine
+    const sameCuisinePool = cuisine
       ? searchSafeDishes(effectiveUser, {
           city: user.city,
           cuisine,
@@ -921,31 +982,47 @@ export async function runFallbackAgentTurn(
           max_eta_minutes: maxEta,
           jain_only: wantsJain ? true : undefined,
           veg_only: wantsVeg && !wantsJain ? true : undefined,
-          limit: 3,
+          limit: 50,
         })
       : [];
-    const altDishes =
-      sameCuisineAlts.length > 0
-        ? sameCuisineAlts
-        : searchSafeDishes(effectiveUser, {
+    const sameCuisineAlts = sameCuisinePool
+      .filter((d) => fitsBudget(calculatePayableBreakdown(d.price).total, budgetConstraint))
+      .slice(0, 3);
+    const broadPool =
+      sameCuisineAlts.length === 0
+        ? searchSafeDishes(effectiveUser, {
             city: user.city,
             max_price: maxPrice,
             max_eta_minutes: maxEta,
             jain_only: wantsJain ? true : undefined,
             veg_only: wantsVeg && !wantsJain ? true : undefined,
-            limit: 3,
-          });
-    // If user asked for a bulk order (e.g. "10 paneer biryanis") and the exact dish isn't in this city, check closest veg/safe dish with qty so high-value >₹2000 guardrail triggers properly!
-    if (qty >= 5 && dishKw) {
+            limit: 50,
+          })
+        : [];
+    const altDishes =
+      sameCuisineAlts.length > 0
+        ? sameCuisineAlts
+        : broadPool
+            .filter((d) => fitsBudget(calculatePayableBreakdown(d.price).total, budgetConstraint))
+            .slice(0, 3);
+    // If user asked for a bulk order (e.g. "10 paneer biryanis") WITHOUT an explicit budget cap and the exact dish isn't in this city, check closest veg/safe dish with qty so high-value >₹2000 guardrail triggers properly!
+    if (qty >= 5 && dishKw && !budgetConstraint) {
       const bulkCandidates = searchSafeDishes(effectiveUser, {
         city: user.city,
-        max_price: maxPrice,
         jain_only: wantsJain ? true : undefined,
         veg_only: wantsVeg && !wantsJain ? true : undefined,
         limit: 5,
       });
       const bulkPick = bulkCandidates[0];
       if (bulkPick && bulkPick.price * qty > CONFIG.HIGH_VALUE_THRESHOLD) {
+        if (existingCart.items.length > 0 && !incrementalAdd) {
+          if (preview?.confirmation_id) {
+            invalidatePreviewConfirmation(user, preview.confirmation_id);
+          }
+          for (const item of existingCart.items) {
+            await runTool(user, "remove_from_cart", { dish_id: item.dish_id }, traces, onTrace);
+          }
+        }
         await runTool(user, "add_to_cart", { dish_id: bulkPick.id, quantity: qty }, traces, onTrace);
         const prevRes = await runTool(user, "preview_order", {}, traces, onTrace);
         if (!prevRes.isError) {
@@ -953,29 +1030,76 @@ export async function runFallbackAgentTurn(
           highValueWarned = true;
           guardrailTriggered = true;
           return baseResult(
-            `I couldn't find exact **${dishKw}** in ${user.city}, so I queued **${qty}× ${bulkPick.name}** (${bulkPick.restaurant_name}) as the closest ${user.diet} option.\n\n${formatCartPreviewText(preview, hinglish)}`
+            `I couldn't find exact **${dishKw}** in ${user.city}, so I queued **${qty}× ${bulkPick.name}** (${bulkPick.restaurant_name}) as the closest ${user.diet} option.\n\n${formatCartPreviewText(preview, hinglish, budgetConstraint)}`
           );
         }
       }
     }
+    const budgetSuffix = budgetConstraint
+      ? ` within your ${budgetConstraint.strict ? "below " : ""}₹${budgetConstraint.amount} budget (including GST & delivery)`
+      : "";
     const note =
       altDishes.length > 0
-        ? `I couldn't find any **${dishKw || cuisine || "matching"}** dishes in ${user.city} that are completely safe for your profile (${effectiveUser.diet}, avoiding ${effectiveAllergens.join(", ") || "none"}). Here are safe alternatives instead:\n\n${altDishes
-            .map(
-              (d) =>
-                `• **${d.name}** (${d.restaurant_name}) — ₹${d.price}, ETA ~${d.eta_minutes}m`
-            )
+        ? `I couldn't find any **${dishKw || cuisine || "matching"}** dishes in ${user.city}${budgetSuffix} that are completely safe for your profile (${effectiveUser.diet}, avoiding ${effectiveAllergens.join(", ") || "none"}). Here are safe alternatives instead:\n\n${altDishes
+            .map((d) => {
+              const bd = calculatePayableBreakdown(d.price);
+              return `• **${d.name}** (${d.restaurant_name}) — ₹${d.price} (payable ₹${bd.total} incl. GST & delivery, ETA ~${d.eta_minutes}m)`;
+            })
             .join("\n")}\n\nWould you like me to add one of these?`
-        : `I couldn't find any safe dishes matching those exact filters in ${user.city}. Try relaxing the price or ETA limit?`;
+        : `I couldn't find any safe dishes matching those exact filters in ${user.city}${budgetSuffix}. Try relaxing the price or ETA limit?`;
     return baseResult(note);
   }
 
-  // Select best dish that fits maxPrice (if single item total <= maxPrice or best available)
-  const chosen =
-    (maxPrice
-      ? candidates.find((d) => d.price * qty <= maxPrice) ??
-        candidates.find((d) => d.price <= maxPrice)
-      : undefined) ?? candidates[0]!;
+  // Filter candidates strictly by final payable amount (subtotal + 5% GST + delivery fee)
+  const baseSubtotal = incrementalAdd ? existingCart.subtotal : 0;
+  const affordable = budgetConstraint
+    ? candidates.filter((d) =>
+        fitsBudget(
+          calculatePayableBreakdown(baseSubtotal + d.price * qty).total,
+          budgetConstraint
+        )
+      )
+    : candidates;
+
+  if (budgetConstraint && affordable.length === 0) {
+    // Check if any safe dish fits the explicit budget when ignoring incremental cart items or find cheapest option to explain clearly
+    const cheapestCandidate = [...candidates].sort((a, b) => a.price - b.price)[0]!;
+    const cheapestBreakdown = calculatePayableBreakdown(baseSubtotal + cheapestCandidate.price * qty);
+    const sameCityBudgetAlts = searchSafeDishes(effectiveUser, {
+      city: user.city,
+      max_price: maxPrice,
+      max_eta_minutes: maxEta,
+      jain_only: wantsJain ? true : undefined,
+      veg_only: wantsVeg && !wantsJain ? true : undefined,
+      limit: 50,
+    })
+      .filter((d) =>
+        fitsBudget(calculatePayableBreakdown(d.price * qty).total, budgetConstraint)
+      )
+      .slice(0, 3);
+
+    const cmpWord = budgetConstraint.strict ? "below" : "within";
+    const lines = [
+      `I couldn't find a matching **${effectiveUser.diet}**${
+        effectiveAllergens.length > 0 ? ` (${effectiveAllergens.join(", ")}-free)` : ""
+      } dish${maxEta ? ` arriving within ${maxEta} min` : ""} whose **final payable amount** (including GST and delivery) is ${cmpWord} **₹${budgetConstraint.amount}**.`,
+      `The lowest matching option is **${cheapestCandidate.name}** (${cheapestCandidate.restaurant_name}) at ₹${cheapestCandidate.price} → **₹${cheapestBreakdown.total}** payable (Subtotal: ₹${cheapestBreakdown.subtotal} · GST: ₹${cheapestBreakdown.tax} · Delivery: ${cheapestBreakdown.delivery_fee === 0 ? "FREE" : `₹${cheapestBreakdown.delivery_fee}`}).`,
+    ];
+    if (sameCityBudgetAlts.length > 0) {
+      lines.push(
+        "",
+        `Here are safe options in ${user.city} that DO fit ${cmpWord} ₹${budgetConstraint.amount} (incl. GST & delivery):`,
+        ...sameCityBudgetAlts.map((d) => {
+          const bd = calculatePayableBreakdown(d.price * qty);
+          return `• **${d.name}** (${d.restaurant_name}) — ₹${d.price} (payable **₹${bd.total}**, spice ${d.spice_level}/5, ETA ~${d.eta_minutes}m)`;
+        })
+      );
+    }
+    lines.push("", `I did **not** add any over-budget item to your cart. Would you like to raise your budget or pick one of these alternatives?`);
+    return baseResult(lines.join("\n"));
+  }
+
+  const chosen = affordable[0]!;
 
   // Fetch menu for transparency/trace
   await runTool(
@@ -985,6 +1109,18 @@ export async function runFallbackAgentTurn(
     traces,
     onTrace
   );
+
+  // Never carry previous cart quantities into a new standalone ordering request without explicit incremental wording!
+  let clearedPrevItems: string[] = [];
+  if (existingCart.items.length > 0 && !incrementalAdd) {
+    if (preview?.confirmation_id) {
+      invalidatePreviewConfirmation(user, preview.confirmation_id);
+    }
+    for (const item of existingCart.items) {
+      await runTool(user, "remove_from_cart", { dish_id: item.dish_id }, traces, onTrace);
+      clearedPrevItems.push(`${item.quantity}× ${item.dish_name}`);
+    }
+  }
 
   // Add chosen dish to cart
   const addRes = await runTool(
@@ -1019,10 +1155,16 @@ export async function runFallbackAgentTurn(
     effectiveAllergens.length > 0
       ? ` (verified free of **${effectiveAllergens.join(", ")}**)`
       : "";
+  const replacedNote =
+    clearedPrevItems.length > 0
+      ? `\n\n_Replaced previous cart item${clearedPrevItems.length === 1 ? "" : "s"} (${clearedPrevItems.join(", ")}) so your new request starts fresh at **${qty}×**._`
+      : "";
 
   const intro = hinglish
-    ? `Maine **${qty}× ${chosen.name}** (${chosen.restaurant_name}) cart mein add kar diya${safetyTag}.`
-    : `I found a great **${user.diet}** match${safetyTag} and added **${qty}× ${chosen.name}** from **${chosen.restaurant_name}** to your cart.`;
+    ? `Maine **${qty}× ${chosen.name}** (${chosen.restaurant_name}) cart mein add kar diya${safetyTag}.${replacedNote}`
+    : `I found a great **${user.diet}** match${safetyTag} and added **${qty}× ${chosen.name}** from **${chosen.restaurant_name}** to your cart.${replacedNote}`;
 
-  return baseResult(`${intro}\n\n${formatCartPreviewText(preview, hinglish)}`);
+  return baseResult(
+    `${intro}\n\n${formatCartPreviewText(preview, hinglish, budgetConstraint)}`
+  );
 }

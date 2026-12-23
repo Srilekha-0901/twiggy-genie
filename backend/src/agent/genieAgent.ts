@@ -217,9 +217,11 @@ export async function runGenieTurn(
     .reverse()
     .find((m) => m.role === "assistant")?.metadata;
 
+  const cartAtStart = getCart(user);
   const ctx = {
-    lastPreview: lastAssistantMeta?.preview ?? null,
-    highValueWarned: Boolean(lastAssistantMeta?.highValueWarned),
+    lastPreview: cartAtStart.items.length > 0 ? lastAssistantMeta?.preview ?? null : null,
+    highValueWarned:
+      cartAtStart.items.length > 0 ? Boolean(lastAssistantMeta?.highValueWarned) : false,
   };
 
   if (options.persist !== false) {

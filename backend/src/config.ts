@@ -4,6 +4,8 @@ import dotenv from "dotenv";
 dotenv.config();
 
 export const CONFIG = {
+  NODE_ENV: process.env.NODE_ENV || "development",
+  IS_PROD: process.env.NODE_ENV === "production",
   PORT: Number(process.env.PORT || 5000),
   JWT_SECRET: process.env.JWT_SECRET || "twiggy-genie-dev-secret-change-in-prod",
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || "7d",

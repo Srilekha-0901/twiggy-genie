@@ -7,14 +7,17 @@ services:
     startCommand: cd backend && npm start
     healthCheckPath: /health
     envVars:
+      - key: NODE_ENV
+        value: production
       - key: NODE_VERSION
         value: 22.14.0
       - key: JWT_SECRET
         generateValue: true
       - key: ORDER_STEP_SECONDS
         value: "12"
+      # Set to your deployed frontend origin (comma-separated if multiple), e.g. https://your-app.vercel.app
       - key: FRONTEND_ORIGIN
-        value: "*"
+        sync: false
       # Optional live LLM providers (configure in Render Dashboard; never commit values)
       - key: GEMINI_API_KEY
         sync: false

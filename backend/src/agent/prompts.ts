@@ -29,5 +29,6 @@ STRICT SAFETY & BEHAVIOR RULES:
    - Always call preview_order and present a concise summary (items, restaurant, ETA, total, address) and ask the user to confirm ("yes" / "haan") BEFORE calling place_order.
    - NEVER call place_order without explicit user confirmation in the conversation and a valid confirmation_id from preview_order.
    - HIGH-VALUE RULE: If the total exceeds ₹2,000, warn the user explicitly and ask for a SECOND confirmation before calling place_order with confirm_high_value=true.
+   - STRICT BUDGET & QUANTITY RULE: When the user states an explicit budget (e.g. "below ₹300 including GST and delivery"), treat it as a strict cap on the FINAL payable total (subtotal + 5% GST + delivery fee), never substitute the profile default budget of ₹${user.budget}, default quantity to 1, and never silently carry previous cart items into a new standalone ordering request.
 6. HINGLISH & TONE: Understand and naturally match English or Hinglish if the user writes in Hinglish (e.g. "kuch teekha 300 ke andar"). Keep responses concise, helpful, and structured with ₹ prices and ETA minutes.`;
 }

@@ -182,24 +182,92 @@ export function addGroupOrderItem(
   return getGroupOrder(group.code);
 }
 
+function assertGroupStatusImportable(code: string, status: string): void {
+  if (status === "OPEN") return;
+  if (status === "IMPORTING") {
+    throw Object.assign(
+      new Error(`Group order "${code}" import is already in progress. Please wait and try again.`),
+      { status: 409, code: "GROUP_IMPORT_IN_PROGRESS" }
+    );
+  }
+  if (status === "IMPORTED") {
+    throw Object.assign(
+      new Error(`Group order "${code}" has already been imported`),
+      { status: 409, code: "GROUP_ALREADY_IMPORTED" }
+    );
+  }
+  throw Object.assign(
+    new Error(`Group order "${code}" cannot be imported in status "${status}"`),
+    { status: 409, code: "GROUP_NOT_OPEN" }
+  );
+}
+
 export function finalizeGroupOrderToHostCart(
   host: UserProfile,
   code: string
 ): { group: GroupOrderView; added_count: number } {
-  const group = getGroupOrder(code);
-  if (group.host_user_id !== host.id) {
-    throw Object.assign(new Error("Only the host can import this group order"), {
-      status: 403,
-    });
-  }
-  let added = 0;
-  for (const item of group.items) {
-    addToCart(host, item.dish_id, item.quantity);
-    added += item.quantity;
-  }
   const db = getDb();
-  db.prepare("UPDATE group_orders SET status = 'IMPORTED' WHERE code = ?").run(
-    group.code
-  );
-  return { group: getGroupOrder(group.code), added_count: added };
+  let added = 0;
+  let canonicalCode = code.trim();
+  let txActive = false;
+
+  db.exec("BEGIN IMMEDIATE TRANSACTION;");
+  txActive = true;
+  try {
+    const group = getGroupOrder(canonicalCode);
+    canonicalCode = group.code;
+
+    if (group.host_user_id !== host.id) {
+      throw Object.assign(new Error("Only the host can import this group order"), {
+        status: 403,
+        code: "FORBIDDEN",
+      });
+    }
+
+    assertGroupStatusImportable(group.code, group.status);
+
+    if (group.items.length === 0) {
+      throw Object.assign(new Error("Group order has no items to import"), {
+        status: 400,
+        code: "EMPTY_GROUP_ORDER",
+      });
+    }
+
+    // Atomically transition OPEN -> IMPORTING within the transaction
+    const claim = db
+      .prepare(
+        "UPDATE group_orders SET status = 'IMPORTING' WHERE code = ? AND status = 'OPEN'"
+      )
+      .run(group.code);
+    if (Number(claim.changes) === 0) {
+      const latest = db
+        .prepare("SELECT status FROM group_orders WHERE code = ?")
+        .get(group.code) as unknown as { status: string } | undefined;
+      assertGroupStatusImportable(group.code, latest?.status ?? "IMPORTED");
+    }
+
+    // Validate & apply every item inside the SAME SQLite transaction.
+    // Any failure (guardrail, >50 qty cap, missing dish, DB error) triggers ROLLBACK,
+    // undoing ALL cart changes made by this import and restoring status to OPEN
+    // while leaving pre-existing host cart items untouched.
+    for (const item of group.items) {
+      addToCart(host, item.dish_id, item.quantity);
+      added += item.quantity;
+    }
+
+    db.prepare("UPDATE group_orders SET status = 'IMPORTED' WHERE code = ?").run(
+      group.code
+    );
+
+    db.exec("COMMIT;");
+    txActive = false;
+  } catch (err) {
+    if (txActive) {
+      db.exec("ROLLBACK;");
+      txActive = false;
+    }
+    throw err;
+  }
+
+  return { group: getGroupOrder(canonicalCode), added_count: added };
 }

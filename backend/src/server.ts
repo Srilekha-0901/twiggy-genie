@@ -1,4 +1,4 @@
-import express, { type Request, type Response } from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
 import cors from "cors";
 import { CONFIG } from "./config";
 import { getDb } from "./db";
@@ -11,6 +11,16 @@ import chatRoutes from "./routes/chat";
 import groupOrderRoutes from "./routes/groupOrders";
 import { detectActiveProvider } from "./agent/llmProviders";
 
+export function parseAllowedOrigins(raw: string): string[] | "*" {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "*") return "*";
+  const origins = trimmed
+    .split(",")
+    .map((o) => o.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+  return origins.length > 0 ? origins : "*";
+}
+
 export function createApp() {
   // Initialize SQLite database & seed dataset on startup
   const db = getDb();
@@ -22,11 +32,37 @@ export function createApp() {
   ).c;
 
   const app = express();
+  const allowedOrigins = parseAllowedOrigins(CONFIG.FRONTEND_ORIGIN);
 
   app.use(
     cors({
-      origin: CONFIG.FRONTEND_ORIGIN === "*" ? true : CONFIG.FRONTEND_ORIGIN.split(","),
+      origin: (origin, callback) => {
+        // Allow server-to-server, curl, health checks, and MCP clients with no Origin header
+        if (!origin) {
+          callback(null, true);
+          return;
+        }
+        const normalized = origin.trim().replace(/\/+$/, "");
+        if (allowedOrigins === "*" || allowedOrigins.includes(normalized)) {
+          callback(null, true);
+          return;
+        }
+        callback(
+          Object.assign(new Error(`Origin "${origin}" is not allowed by CORS`), {
+            status: 403,
+            code: "CORS_ORIGIN_DENIED",
+          })
+        );
+      },
       credentials: true,
+      methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+      allowedHeaders: [
+        "Content-Type",
+        "Authorization",
+        "Accept",
+        "Mcp-Session-Id",
+        "Mcp-Protocol-Version",
+      ],
       exposedHeaders: ["Mcp-Session-Id"],
     })
   );
@@ -63,15 +99,47 @@ export function createApp() {
   app.use("/api", chatRoutes);
   app.use("/api", groupOrderRoutes);
 
+  // Consistent JSON 404 for unknown API routes
+  app.use("/api", (_req: Request, res: Response) => {
+    res.status(404).json({ error: "API endpoint not found", code: "NOT_FOUND" });
+  });
+
+  // Global JSON error handler (handles malformed JSON, CORS denials, and unexpected errors)
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const errObj = err as { status?: number; type?: string; code?: string; message?: string };
+    if (errObj?.type === "entity.parse.failed") {
+      return res.status(400).json({ error: "Invalid JSON request body", code: "INVALID_JSON" });
+    }
+    const status = typeof errObj?.status === "number" ? errObj.status : 500;
+    const code = errObj?.code || (status === 500 ? "INTERNAL_ERROR" : "REQUEST_ERROR");
+    const message =
+      status === 500 && CONFIG.IS_PROD
+        ? "Internal server error"
+        : errObj?.message || "Request failed";
+    return res.status(status).json({ error: message, code });
+  });
+
   return app;
 }
 
 if (require.main === module) {
+  if (CONFIG.IS_PROD) {
+    if (CONFIG.FRONTEND_ORIGIN.trim() === "*") {
+      console.warn(
+        "WARNING: FRONTEND_ORIGIN is '*'. Set it to your deployed frontend URL (comma-separated if multiple) for strict production CORS."
+      );
+    }
+    if (CONFIG.JWT_SECRET === "twiggy-genie-dev-secret-change-in-prod") {
+      console.warn(
+        "WARNING: JWT_SECRET is using the development fallback. Set a strong secret in your production environment."
+      );
+    }
+  }
   const app = createApp();
   app.listen(CONFIG.PORT, "0.0.0.0", () => {
     const provider = detectActiveProvider();
     console.log(
-      `Twiggy Genie running on http://localhost:${CONFIG.PORT} (MCP: /mcp, Eval Token: /api/eval/token, Agent: ${provider.provider}/${provider.model})`
+      `Twiggy Genie running on port ${CONFIG.PORT} (env=${CONFIG.NODE_ENV}, MCP: /mcp, Eval Token: /api/eval/token, Agent: ${provider.provider}/${provider.model})`
     );
   });
 }

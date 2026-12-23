@@ -26,6 +26,27 @@ export function computeCartHash(items: CartItem[]): string {
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
+export function calculatePayableBreakdown(subtotal: number): {
+  subtotal: number;
+  tax: number;
+  delivery_fee: number;
+  total: number;
+} {
+  const cleanSubtotal = Math.round(Math.max(0, subtotal) * 100) / 100;
+  const tax =
+    cleanSubtotal > 0
+      ? Math.round(cleanSubtotal * CONFIG.TAX_RATE * 100) / 100
+      : 0;
+  const delivery_fee =
+    cleanSubtotal <= 0
+      ? 0
+      : cleanSubtotal >= CONFIG.FREE_DELIVERY_ABOVE
+      ? 0
+      : CONFIG.DELIVERY_FEE;
+  const total = Math.round((cleanSubtotal + tax + delivery_fee) * 100) / 100;
+  return { subtotal: cleanSubtotal, tax, delivery_fee, total };
+}
+
 export function getCart(user: UserProfile): CartSummary {
   const db = getDb();
   const rows = db
@@ -81,17 +102,13 @@ export function getCart(user: UserProfile): CartSummary {
     });
   }
 
-  const subtotal = Math.round(
-    items.reduce((sum, i) => sum + i.line_total, 0) * 100
-  ) / 100;
-  const tax = items.length > 0 ? Math.round(subtotal * CONFIG.TAX_RATE * 100) / 100 : 0;
-  const deliveryFee =
-    items.length === 0
-      ? 0
-      : subtotal >= CONFIG.FREE_DELIVERY_ABOVE
-      ? 0
-      : CONFIG.DELIVERY_FEE;
-  const total = Math.round((subtotal + tax + deliveryFee) * 100) / 100;
+  const rawSubtotal = items.reduce((sum, i) => sum + i.line_total, 0);
+  const {
+    subtotal,
+    tax,
+    delivery_fee: deliveryFee,
+    total,
+  } = calculatePayableBreakdown(rawSubtotal);
   const etaMinutes =
     items.length > 0 ? Math.max(...items.map((i) => i.eta_minutes)) : 0;
   const itemCount = items.reduce((s, i) => s + i.quantity, 0);
