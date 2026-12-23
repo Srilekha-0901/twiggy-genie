@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   ShoppingBag,
   Trash2,
+  X,
 } from "lucide-react";
 import type { CartSummary, OrderPreview } from "../lib/api";
 
@@ -37,6 +38,7 @@ export function CartPanel({
   onClear,
   onPreview,
   onPlaceOrder,
+  onClose,
 }: {
   cart: CartSummary | null;
   preview: OrderPreview | null;
@@ -45,30 +47,43 @@ export function CartPanel({
   onClear: () => void;
   onPreview: () => void;
   onPlaceOrder: (confirmationId: string, confirmHighValue: boolean) => void;
+  onClose?: () => void;
 }) {
   const items = cart?.items ?? [];
 
   return (
     <aside className="flex h-full flex-col border-l border-[#dfe7e1] bg-white">
-      <div className="flex items-center justify-between border-b border-[#e8efea] px-5 py-4">
-        <div className="flex items-center gap-2">
-          <ShoppingBag className="h-4 w-4 text-[#155d3b]" />
-          <h2 className="text-sm font-semibold text-[#16221b]">Live Cart</h2>
+      <div className="flex items-center justify-between gap-2 border-b border-[#e8efea] px-5 py-4">
+        <div className="flex min-w-0 items-center gap-2">
+          <ShoppingBag className="h-4 w-4 shrink-0 text-[#155d3b]" />
+          <h2 className="truncate text-sm font-semibold text-[#16221b]">Live Cart</h2>
           {cart && cart.item_count > 0 && (
-            <span className="rounded-full bg-[#e6f4ec] px-2 py-0.5 text-[11px] font-semibold text-[#155d3b]">
+            <span className="shrink-0 rounded-full bg-[#e6f4ec] px-2 py-0.5 text-[11px] font-semibold text-[#155d3b]">
               {cart.item_count}
             </span>
           )}
         </div>
-        {items.length > 0 && (
-          <button
-            type="button"
-            onClick={onClear}
-            className="text-[11px] font-medium text-[#7c8f83] transition hover:text-[#be123c]"
-          >
-            Clear
-          </button>
-        )}
+        <div className="flex shrink-0 items-center gap-2">
+          {items.length > 0 && (
+            <button
+              type="button"
+              onClick={onClear}
+              className="rounded-lg px-2 py-1 text-[11px] font-medium text-[#7c8f83] transition hover:bg-[#fff1f2] hover:text-[#be123c]"
+            >
+              Clear
+            </button>
+          )}
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close cart"
+              className="rounded-lg p-1 text-[#5c6e63] transition hover:bg-[#eef3ef]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 py-4">

@@ -1,5 +1,19 @@
+const RAW_API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "")
+  .trim()
+  .replace(/\/+$/, "");
+
+// Never fall back to localhost in production builds; require NEXT_PUBLIC_API_URL explicitly.
 export const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:5000";
+  RAW_API_URL || (process.env.NODE_ENV === "production" ? "" : "http://localhost:5000");
+
+function assertApiBase(): string {
+  if (!API_BASE) {
+    throw new Error(
+      "Backend API URL is not configured. Set NEXT_PUBLIC_API_URL in your deployment environment."
+    );
+  }
+  return API_BASE;
+}
 
 export type Diet = "veg" | "jain" | "eggetarian" | "nonveg";
 
@@ -192,6 +206,7 @@ export async function apiRequest<T>(
   options: RequestInit = {},
   token?: string | null
 ): Promise<T> {
+  const baseUrl = assertApiBase();
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     ...(options.headers as Record<string, string> | undefined),
@@ -199,15 +214,30 @@ export async function apiRequest<T>(
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  const resp = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(`${baseUrl}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch {
+    throw new Error(
+      "Unable to reach the Twiggy Genie backend. Please check your connection or try again shortly."
+    );
+  }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error((data as { error?: string }).error || `Request failed (${resp.status})`);
   }
   return data as T;
+}
+
+export async function checkBackendHealth(): Promise<{
+  status: string;
+  restaurants: number;
+  dishes: number;
+}> {
+  return apiRequest("/health");
 }
 
 export interface StreamHandlers {
@@ -220,24 +250,63 @@ export interface StreamHandlers {
   onError: (err: string) => void;
 }
 
+function dispatchSseBlock(block: string, handlers: StreamHandlers): void {
+  const lines = block.split(/\r?\n/);
+  let event = "message";
+  let dataStr = "";
+  for (const line of lines) {
+    if (line.startsWith("event:")) event = line.slice(6).trim();
+    else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+  }
+  if (!dataStr) return;
+  try {
+    const parsed = JSON.parse(dataStr);
+    if (event === "tool_call") handlers.onToolCall(parsed);
+    else if (event === "delta") handlers.onDelta(parsed.text || "");
+    else if (event === "cart") handlers.onCart(parsed);
+    else if (event === "preview") handlers.onPreview(parsed);
+    else if (event === "order") handlers.onOrder(parsed);
+    else if (event === "done") handlers.onDone(parsed);
+    else if (event === "error") handlers.onError(parsed.error || "Unknown error");
+  } catch {
+    // ignore malformed chunk
+  }
+}
+
 export async function streamGenieChat(
   token: string,
   message: string,
   handlers: StreamHandlers
 ): Promise<void> {
-  const resp = await fetch(`${API_BASE}/api/chat`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "text/event-stream",
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ message, stream: true }),
-  });
+  const baseUrl = assertApiBase();
+  let resp: Response;
+  try {
+    resp = await fetch(`${baseUrl}/api/chat`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ message, stream: true }),
+    });
+  } catch {
+    handlers.onError(
+      "Unable to reach the Twiggy Genie backend. Please check your connection or try again shortly."
+    );
+    return;
+  }
 
   if (!resp.ok || !resp.body) {
-    const err = await resp.text();
-    handlers.onError(err || `Chat request failed (${resp.status})`);
+    const raw = await resp.text().catch(() => "");
+    let messageText = raw;
+    try {
+      const parsed = JSON.parse(raw) as { error?: string };
+      if (parsed.error) messageText = parsed.error;
+    } catch {
+      // keep raw text
+    }
+    handlers.onError(messageText || `Chat request failed (${resp.status})`);
     return;
   }
 
@@ -250,30 +319,17 @@ export async function streamGenieChat(
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
 
-    const blocks = buffer.split("\n\n");
+    const blocks = buffer.split(/\r?\n\r?\n/);
     buffer = blocks.pop() || "";
 
     for (const block of blocks) {
-      const lines = block.split("\n");
-      let event = "message";
-      let dataStr = "";
-      for (const line of lines) {
-        if (line.startsWith("event:")) event = line.slice(6).trim();
-        else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
-      }
-      if (!dataStr) continue;
-      try {
-        const parsed = JSON.parse(dataStr);
-        if (event === "tool_call") handlers.onToolCall(parsed);
-        else if (event === "delta") handlers.onDelta(parsed.text || "");
-        else if (event === "cart") handlers.onCart(parsed);
-        else if (event === "preview") handlers.onPreview(parsed);
-        else if (event === "order") handlers.onOrder(parsed);
-        else if (event === "done") handlers.onDone(parsed);
-        else if (event === "error") handlers.onError(parsed.error || "Unknown error");
-      } catch {
-        // ignore malformed chunk
-      }
+      dispatchSseBlock(block, handlers);
     }
+  }
+
+  // Flush any trailing SSE block emitted without a terminating blank line
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    dispatchSseBlock(buffer, handlers);
   }
 }

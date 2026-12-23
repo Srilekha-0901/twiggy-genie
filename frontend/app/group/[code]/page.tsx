@@ -3,7 +3,7 @@
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, Plus, ShieldCheck, Users } from "lucide-react";
+import { ArrowLeft, Plus, RefreshCw, ShieldCheck, Users } from "lucide-react";
 import {
   apiRequest,
   type DishView,
@@ -18,8 +18,11 @@ function GroupOrderContent() {
   const [name, setName] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [syncing, setSyncing] = useState(false);
 
-  const loadGroup = useCallback(async () => {
+  const syncGroup = useCallback(async () => {
+    if (!code) return;
+    setSyncing(true);
     try {
       const res = await apiRequest<{
         group: GroupOrderView;
@@ -27,14 +30,53 @@ function GroupOrderContent() {
       }>(`/api/group-orders/${code}`);
       setGroup(res.group);
       setDishes(res.available_dishes);
+      setError("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Group order not found");
+      setError(err instanceof Error ? err.message : "Failed to sync group order");
+    } finally {
+      setSyncing(false);
     }
   }, [code]);
 
   useEffect(() => {
-    if (code) void loadGroup();
-  }, [code, loadGroup]);
+    if (!code) return;
+    let cancelled = false;
+    apiRequest<{
+      group: GroupOrderView;
+      available_dishes: DishView[];
+    }>(`/api/group-orders/${code}`)
+      .then((res) => {
+        if (cancelled) return;
+        setGroup(res.group);
+        setDishes(res.available_dishes);
+        setError("");
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Group order not found");
+      });
+
+    // Keep the group basket synchronized across participants while OPEN
+    const interval = setInterval(() => {
+      apiRequest<{
+        group: GroupOrderView;
+        available_dishes: DishView[];
+      }>(`/api/group-orders/${code}`)
+        .then((res) => {
+          if (cancelled) return;
+          setGroup(res.group);
+          setDishes(res.available_dishes);
+        })
+        .catch(() => {
+          // transient polling failure; keep current view until user retries
+        });
+    }, 8000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [code]);
 
   const handleAdd = async (dishId: string) => {
     setNotice("");
@@ -150,9 +192,21 @@ function GroupOrderContent() {
               </div>
 
               <div className="rounded-2xl border border-[#dfe7e1] bg-white p-5 h-fit">
-                <h2 className="text-sm font-bold text-[#16221b]">
-                  Group Basket ({group.items.length})
-                </h2>
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-bold text-[#16221b]">
+                    Group Basket ({group.items.length})
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => void syncGroup()}
+                    disabled={syncing}
+                    title="Sync group cart"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#d4e5da] px-2 py-1 text-[10px] font-semibold text-[#155d3b] transition hover:bg-[#f4f9f6] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin" : ""}`} />
+                    Sync
+                  </button>
+                </div>
                 {group.items.length === 0 ? (
                   <p className="mt-3 text-xs text-[#6d8074]">
                     No items added yet. Pick a safe dish to join!

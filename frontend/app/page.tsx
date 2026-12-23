@@ -232,13 +232,19 @@ export default function HomePage() {
 
   // Restore session from localStorage
   useEffect(() => {
+    let cancelled = false;
     const saved = typeof window !== "undefined" ? localStorage.getItem("twiggy_token") : null;
     if (!saved) {
-      setBooting(false);
-      return;
+      Promise.resolve().then(() => {
+        if (!cancelled) setBooting(false);
+      });
+      return () => {
+        cancelled = true;
+      };
     }
     apiRequest<{ user: UserProfile }>("/api/auth/profile", {}, saved)
       .then(async (res) => {
+        if (cancelled) return;
         setToken(saved);
         setUser(res.user);
         await loadWorkspaceData(saved, res.user);
@@ -246,10 +252,13 @@ export default function HomePage() {
       .catch(() => {
         localStorage.removeItem("twiggy_token");
       })
-      .finally(() => setBooting(false));
+      .finally(() => {
+        if (!cancelled) setBooting(false);
+      });
 
     const mapRef = sseRef.current;
     return () => {
+      cancelled = true;
       for (const es of mapRef.values()) es.close();
       mapRef.clear();
     };
@@ -260,30 +269,50 @@ export default function HomePage() {
   }, [messages, sending]);
 
   // Fetch restaurants when tab opens or filters change
-  const loadRestaurants = useCallback(async () => {
-    if (!token) return;
+  useEffect(() => {
+    if (tab !== "restaurants" || !token) return;
+    let cancelled = false;
     const params = new URLSearchParams();
     if (restQuery.trim()) params.set("query", restQuery.trim());
     if (restCuisine) params.set("cuisine", restCuisine);
     if (restIncludeClosed) params.set("include_closed", "true");
     params.set("limit", "40");
-    try {
-      const res = await apiRequest<{ restaurants: RestaurantView[] }>(
-        `/api/restaurants?${params.toString()}`,
-        {},
-        token
-      );
-      setRestaurants(res.restaurants);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Failed to load restaurants", "err");
-    }
-  }, [token, restQuery, restCuisine, restIncludeClosed, showToast]);
+    apiRequest<{ restaurants: RestaurantView[] }>(
+      `/api/restaurants?${params.toString()}`,
+      {},
+      token
+    )
+      .then((res) => {
+        if (!cancelled) setRestaurants(res.restaurants);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          showToast(err instanceof Error ? err.message : "Failed to load restaurants", "err");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, token, restQuery, restCuisine, restIncludeClosed, showToast]);
 
+  // Keep the open Group Order modal synced with friends' additions
   useEffect(() => {
-    if (tab === "restaurants" && token) {
-      void loadRestaurants();
-    }
-  }, [tab, token, loadRestaurants]);
+    if (!groupModal) return;
+    let cancelled = false;
+    const interval = setInterval(() => {
+      apiRequest<{ group: GroupOrderView }>(`/api/group-orders/${groupModal.code}`)
+        .then((res) => {
+          if (!cancelled) setGroupModal(res.group);
+        })
+        .catch(() => {
+          // ignore transient sync error
+        });
+    }, 6000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [groupModal]);
 
   const handleAuth = async (authedUser: UserProfile, authedToken: string) => {
     localStorage.setItem("twiggy_token", authedToken);
@@ -339,62 +368,89 @@ export default function HomePage() {
 
     setMessages((prev) => [...prev, userMsg, asstPlaceholder]);
 
-    await streamGenieChat(token, text, {
-      onToolCall: (trace) => {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === asstId ? { ...m, tool_calls: [...m.tool_calls, trace] } : m
-          )
-        );
-      },
-      onDelta: (chunk) => {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === asstId ? { ...m, content: m.content + chunk } : m
-          )
-        );
-      },
-      onCart: (nextCart) => setCart(nextCart),
-      onPreview: (nextPreview) => {
-        setPreview(nextPreview);
-        setMessages((prev) =>
-          prev.map((m) => (m.id === asstId ? { ...m, preview: nextPreview } : m))
-        );
-      },
-      onOrder: (newOrder) => {
-        setOrders((prev) => {
-          const exists = prev.some((o) => o.id === newOrder.id);
-          return exists
-            ? prev.map((o) => (o.id === newOrder.id ? newOrder : o))
-            : [newOrder, ...prev];
-        });
-        setMessages((prev) =>
-          prev.map((m) => (m.id === asstId ? { ...m, order: newOrder } : m))
-        );
-        subscribeToOrder(newOrder.id, token);
-      },
-      onDone: (meta) => {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === asstId
-              ? { ...m, content: m.content || meta.reply, streaming: false }
-              : m
-          )
-        );
-        speakText(meta.reply);
-        setSending(false);
-      },
-      onError: (err) => {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === asstId
-              ? { ...m, content: `Error: ${err}`, streaming: false }
-              : m
-          )
-        );
-        setSending(false);
-      },
-    });
+    let completed = false;
+    const finishWithError = (errText: string) => {
+      completed = true;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === asstId
+            ? { ...m, content: `Error: ${errText}`, streaming: false }
+            : m
+        )
+      );
+      showToast(errText, "err");
+      setSending(false);
+    };
+
+    try {
+      await streamGenieChat(token, text, {
+        onToolCall: (trace) => {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === asstId ? { ...m, tool_calls: [...m.tool_calls, trace] } : m
+            )
+          );
+        },
+        onDelta: (chunk) => {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === asstId ? { ...m, content: m.content + chunk } : m
+            )
+          );
+        },
+        onCart: (nextCart) => {
+          setCart(nextCart);
+          if (nextCart.items.length === 0) {
+            setPreview(null);
+            setMessages((prev) =>
+              prev.map((m) => (m.preview ? { ...m, preview: null } : m))
+            );
+          }
+        },
+        onPreview: (nextPreview) => {
+          setPreview(nextPreview);
+          setMessages((prev) =>
+            prev.map((m) => (m.id === asstId ? { ...m, preview: nextPreview } : m))
+          );
+        },
+        onOrder: (newOrder) => {
+          setOrders((prev) => {
+            const exists = prev.some((o) => o.id === newOrder.id);
+            return exists
+              ? prev.map((o) => (o.id === newOrder.id ? newOrder : o))
+              : [newOrder, ...prev];
+          });
+          setMessages((prev) =>
+            prev.map((m) => (m.id === asstId ? { ...m, order: newOrder } : m))
+          );
+          subscribeToOrder(newOrder.id, token);
+        },
+        onDone: (meta) => {
+          completed = true;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === asstId
+                ? { ...m, content: m.content || meta.reply, streaming: false }
+                : m
+            )
+          );
+          speakText(meta.reply);
+          setSending(false);
+        },
+        onError: (err) => {
+          finishWithError(err);
+        },
+      });
+      if (!completed) {
+        finishWithError("Connection closed before Genie finished responding. Please try again.");
+      }
+    } catch (err) {
+      finishWithError(
+        err instanceof Error
+          ? err.message
+          : "Network error while contacting Genie. Please check your connection and try again."
+      );
+    }
   };
 
   // Bonus: Voice Input via Web Speech API
@@ -1450,15 +1506,14 @@ export default function HomePage() {
 
       {/* MOBILE CART DRAWER */}
       {mobileCartOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/40 xl:hidden">
-          <div className="relative flex h-full w-80 max-w-full flex-col bg-white shadow-xl">
-            <button
-              type="button"
-              onClick={() => setMobileCartOpen(false)}
-              className="absolute right-3 top-3.5 z-10 rounded-lg p-1 text-[#5c6e63] hover:bg-[#eef3ef]"
-            >
-              <X className="h-4 w-4" />
-            </button>
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/40 xl:hidden"
+          onClick={() => setMobileCartOpen(false)}
+        >
+          <div
+            className="flex h-full w-80 max-w-full flex-col bg-white shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
             <CartPanel
               cart={cart}
               preview={preview}
@@ -1467,6 +1522,7 @@ export default function HomePage() {
               onClear={handleClearCart}
               onPreview={handlePreviewOrder}
               onPlaceOrder={handlePlaceOrder}
+              onClose={() => setMobileCartOpen(false)}
             />
           </div>
         </div>
@@ -1589,6 +1645,9 @@ export default function HomePage() {
             <p className="mt-2 text-xs text-[#5c6e63]">
               Share this link with friends — everyone can add dishes while staying locked to your diet ({groupModal.diet_lock}) and allergen rules.
             </p>
+            <div className="mt-2 text-[11px] font-medium text-[#155d3b]">
+              Group Basket: {groupModal.items.length} item{groupModal.items.length === 1 ? "" : "s"} · ₹{groupModal.total}
+            </div>
             <div className="mt-3 flex items-center gap-2 rounded-xl border border-[#d4e5da] bg-[#f4f9f6] p-2.5">
               <code className="flex-1 truncate text-xs text-[#155d3b]">
                 {typeof window !== "undefined"
