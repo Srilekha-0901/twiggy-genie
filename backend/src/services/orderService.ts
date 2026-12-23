@@ -342,6 +342,19 @@ export function listOrders(user: UserProfile): OrderRecord[] {
   return rows.map(rowToOrder);
 }
 
+export function invalidatePreviewConfirmation(
+  user: UserProfile,
+  confirmationId: string
+): boolean {
+  const db = getDb();
+  const res = db
+    .prepare(
+      "UPDATE order_confirmations SET expires_at = ? WHERE id = ? AND user_id = ? AND used_at IS NULL"
+    )
+    .run("1970-01-01T00:00:00.000Z", confirmationId.trim(), user.id);
+  return Number(res.changes) > 0;
+}
+
 export function cancelOrder(user: UserProfile, orderId: string): OrderRecord {
   const order = getOrderById(user, orderId);
   if (order.status === "CANCELLED") {

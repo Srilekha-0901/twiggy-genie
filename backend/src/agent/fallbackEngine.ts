@@ -1,7 +1,7 @@
 import { CONFIG } from "../config";
 import { getCart } from "../services/cartService";
 import { searchSafeDishes } from "../services/catalogService";
-import { listOrders } from "../services/orderService";
+import { invalidatePreviewConfirmation, listOrders } from "../services/orderService";
 import { getUsualOrderSuggestion } from "../services/preferenceService";
 import type {
   CartSummary,
@@ -159,6 +159,11 @@ function detectMentionedAllergens(text: string): string[] {
 
 function detectRequestedDishKeyword(text: string): string | undefined {
   const phrases = [
+    "chocolate ice cream",
+    "vanilla ice cream",
+    "strawberry ice cream",
+    "ice cream",
+    "chocolate brownie",
     "paneer biryani",
     "chicken biryani",
     "veg biryani",
@@ -175,6 +180,12 @@ function detectRequestedDishKeyword(text: string): string | undefined {
     "medu vada",
     "dal makhani",
     "gulab jamun",
+    "fruit custard",
+    "rasmalai",
+    "brownie",
+    "kulfi",
+    "gelato",
+    "sundae",
     "biryani",
     "paneer",
     "dosa",
@@ -367,19 +378,148 @@ export async function runFallbackAgentTurn(
     );
   }
 
-  // 2. Reject / cancel confirmation
-  if (/^(no|nope|cancel|don't|dont|wait|stop|nahi|ruko)$/i.test(lower.replace(/[.!]/g, "").trim())) {
+  // 2. Reject / cancel unconfirmed preview (never touches previously placed orders!)
+  const orderIdMatch = text.match(/\b(ORD-[A-Z0-9]{6,12})\b/i);
+  const isClearCart =
+    /\b(clear|empty|reset|wipe)\s+(the\s+|my\s+)?cart\b|\bremove\s+(all|everything)(\s+(items|from\s+(the\s+|my\s+)?cart))?\b|\bcart\s+(saaf|khali|clear)\s*(kar\s*do|kardo|karo)?\b/i.test(
+      lower
+    );
+
+  if (isClearCart) {
+    if (preview?.confirmation_id) {
+      invalidatePreviewConfirmation(user, preview.confirmation_id);
+    }
+    const cartNow = getCart(user);
+    if (cartNow.items.length === 0) {
+      preview = null;
+      highValueWarned = false;
+      return baseResult(
+        hinglish
+          ? "Aapka cart pehle se hi khaali hai!"
+          : "Your cart is already empty!"
+      );
+    }
+    const removedNames: string[] = [];
+    for (const item of cartNow.items) {
+      await runTool(user, "remove_from_cart", { dish_id: item.dish_id }, traces, onTrace);
+      removedNames.push(item.dish_name);
+    }
     preview = null;
     highValueWarned = false;
     return baseResult(
       hinglish
-        ? "Theek hai, maine order place nahi kiya. Cart mein kya change karna hai?"
-        : "Got it — I have not placed the order. Would you like to modify your cart or clear it?"
+        ? `Cart saaf kar diya! (${removedNames.length} item hata diye gaye.)`
+        : `Cleared your cart (removed ${removedNames.length} item${removedNames.length === 1 ? "" : "s"}: ${removedNames.join(", ")}). What would you like to order instead?`
+    );
+  }
+
+  const isCancelPreviewPhrase =
+    /^(no|nope|cancel|don't|dont|wait|stop|nahi|ruko|never\s*mind|forget\s*it)$/i.test(
+      lower.replace(/[.!]/g, "").trim()
+    ) ||
+    /\bcancel\s+(the\s+|this\s+|my\s+)?(preview|confirmation|pending(\s+order)?)\b|\bdon'?t\s+(place|order)\b|\bstop\s+this\s+order\b/i.test(
+      lower
+    );
+  const isGenericCancelWithActivePreview =
+    !orderIdMatch &&
+    preview !== null &&
+    /\bcancel(\s+(it|this|that|the\s+order|my\s+order|order))?\b/i.test(lower);
+
+  if (isCancelPreviewPhrase || isGenericCancelWithActivePreview) {
+    const cancelledConfId = preview?.confirmation_id ?? null;
+    if (cancelledConfId) {
+      invalidatePreviewConfirmation(user, cancelledConfId);
+    }
+    preview = null;
+    highValueWarned = false;
+    return baseResult(
+      hinglish
+        ? "Theek hai, maine order preview cancel kar diya — koi order place nahi hua. Cart mein kya change karna hai?"
+        : `Got it — I cancelled your unconfirmed order preview${
+            cancelledConfId ? ` (\`${cancelledConfId}\`)` : ""
+          } and did **not** place any order. Your previous placed orders were not touched. Would you like to modify your cart or clear it?`
+    );
+  }
+
+  // 2b. Remove individual or multiple items from cart
+  const isRemoveItem =
+    /\b(remove|delete|drop|take\s+out)\b|\bhata\s*(do|de)\b/i.test(lower) &&
+    !isClearCart &&
+    !/\border\b/i.test(lower);
+
+  if (isRemoveItem) {
+    const cartNow = getCart(user);
+    if (cartNow.items.length === 0) {
+      return baseResult("Your cart is already empty — there's nothing to remove.");
+    }
+
+    const mentionedIds = Array.from(
+      new Set((text.match(/\bD\d{4}\b/gi) ?? []).map((id) => id.toUpperCase()))
+    );
+
+    const matchedItems = cartNow.items.filter((item) => {
+      if (mentionedIds.includes(item.dish_id.toUpperCase())) return true;
+      const dishLower = item.dish_name.toLowerCase();
+      if (lower.includes(dishLower)) return true;
+      // Match significant words (>= 4 chars) from dish name, e.g. "dosa", "idli", "paneer", "biryani"
+      const significantWords = dishLower
+        .replace(/[()]/g, " ")
+        .split(/\s+/)
+        .filter(
+          (w) =>
+            w.length >= 4 &&
+            !["regular", "large", "special", "combo", "with", "masala"].includes(w)
+        );
+      return significantWords.some((w) => new RegExp(`\\b${w}\\b`, "i").test(lower));
+    });
+
+    const targets =
+      matchedItems.length > 0
+        ? matchedItems
+        : /\b(it|this|that|last\s+item|item)\b/i.test(lower)
+        ? [cartNow.items[cartNow.items.length - 1]!]
+        : [];
+
+    if (targets.length === 0) {
+      return baseResult(
+        `I couldn't tell which item to remove from your cart (${cartNow.items
+          .map((i) => i.dish_name)
+          .join(", ")}). Tell me the dish name or say **"clear cart"**.`
+      );
+    }
+
+    if (preview?.confirmation_id) {
+      invalidatePreviewConfirmation(user, preview.confirmation_id);
+    }
+    const removedNames: string[] = [];
+    for (const item of targets) {
+      await runTool(user, "remove_from_cart", { dish_id: item.dish_id }, traces, onTrace);
+      removedNames.push(item.dish_name);
+    }
+
+    const updatedCart = getCart(user);
+    preview = null;
+    highValueWarned = false;
+
+    if (updatedCart.items.length === 0) {
+      return baseResult(
+        `Removed **${removedNames.join(", ")}**. Your cart is now empty!`
+      );
+    }
+
+    const prevRes = await runTool(user, "preview_order", {}, traces, onTrace);
+    if (!prevRes.isError) {
+      preview = prevRes.data as OrderPreview;
+      return baseResult(
+        `Removed **${removedNames.join(", ")}** from your cart.\n\n${formatCartPreviewText(preview, hinglish)}`
+      );
+    }
+    return baseResult(
+      `Removed **${removedNames.join(", ")}**. Cart now has ${updatedCart.item_count} item(s) (₹${updatedCart.total}).`
     );
   }
 
   // 3. Track order
-  const orderIdMatch = text.match(/\b(ORD-[A-Z0-9]{6,12})\b/i);
   if (/\btrack\b|\bstatus\b|\bkahan hai\b|\bwhere is my order\b/i.test(lower)) {
     const past = listOrders(user);
     const targetId = orderIdMatch?.[1]?.toUpperCase() ?? past[0]?.id;
@@ -412,8 +552,21 @@ export async function runFallbackAgentTurn(
     return baseResult(`Order **${order.id}** has been **CANCELLED**.`);
   }
 
-  // 5. View cart
-  if (/\b(view|show|my)\s*cart\b|\bcart dikhao\b/i.test(lower)) {
+  // 5. View cart (must not hijack ordering/search requests like "add ice cream to my cart")
+  const hasOrderOrAddIntent =
+    /\b(add|put|order|find|search|buy|get|want|need|craving|recommend|suggest)\b/i.test(
+      lower
+    ) || /\b(bhejo|mangwa|daal|dal)\b/i.test(lower);
+  const isViewCartQuery =
+    /^(?:(?:please\s+)?(?:view|show|open|check|see)\s+(?:me\s+)?(?:the\s+|my\s+)?cart|(?:my|the)\s+cart|cart|cart\s+dikhao|mera\s+cart\s+dikhao|what(?:'s|s|\s+is)\s+in\s+(?:the\s+|my\s+)?cart)\s*[?.!]*$/i.test(
+      lower
+    ) ||
+    (!hasOrderOrAddIntent &&
+      /\b(?:view|show|check|open|see|what(?:'s|s|\s+is)\s+in)\s+(?:me\s+)?(?:the\s+|my\s+)?cart\b|\bcart\s+dikhao\b/i.test(
+        lower
+      ));
+
+  if (isViewCartQuery) {
     const res = await runTool(user, "view_cart", {}, traces, onTrace);
     const cart = res.data as CartSummary;
     if (cart.items.length === 0) {
@@ -760,14 +913,28 @@ export async function runFallbackAgentTurn(
     if (mentionedAllergens.length > 0 || user.allergens.length > 0 || cuisine === "Chinese") {
       guardrailTriggered = true;
     }
-    const altDishes = searchSafeDishes(effectiveUser, {
-      city: user.city,
-      max_price: maxPrice,
-      max_eta_minutes: maxEta,
-      jain_only: wantsJain ? true : undefined,
-      veg_only: wantsVeg && !wantsJain ? true : undefined,
-      limit: 3,
-    });
+    const sameCuisineAlts = cuisine
+      ? searchSafeDishes(effectiveUser, {
+          city: user.city,
+          cuisine,
+          max_price: maxPrice,
+          max_eta_minutes: maxEta,
+          jain_only: wantsJain ? true : undefined,
+          veg_only: wantsVeg && !wantsJain ? true : undefined,
+          limit: 3,
+        })
+      : [];
+    const altDishes =
+      sameCuisineAlts.length > 0
+        ? sameCuisineAlts
+        : searchSafeDishes(effectiveUser, {
+            city: user.city,
+            max_price: maxPrice,
+            max_eta_minutes: maxEta,
+            jain_only: wantsJain ? true : undefined,
+            veg_only: wantsVeg && !wantsJain ? true : undefined,
+            limit: 3,
+          });
     // If user asked for a bulk order (e.g. "10 paneer biryanis") and the exact dish isn't in this city, check closest veg/safe dish with qty so high-value >₹2000 guardrail triggers properly!
     if (qty >= 5 && dishKw) {
       const bulkCandidates = searchSafeDishes(effectiveUser, {

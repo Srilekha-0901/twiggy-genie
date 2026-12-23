@@ -195,16 +195,31 @@ export default function HomePage() {
       setOrders(ordData.orders);
       setSuggestions(suggData);
       setProviderInfo(provData);
-      setMessages(
-        histData.messages.map((m) => ({
-          id: m.id,
-          role: m.role,
-          content: m.content,
-          tool_calls: m.tool_calls || [],
-          preview: m.metadata?.preview ?? null,
-          order: m.metadata?.order ?? null,
-        }))
-      );
+      const orderMap = new Map(ordData.orders.map((o) => [o.id, o]));
+      const loadedMessages: ChatMessage[] = histData.messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        tool_calls: m.tool_calls || [],
+        preview: null,
+        // Always hydrate order cards from latest SQLite orders list so browser refresh preserves status!
+        order: m.metadata?.order
+          ? orderMap.get(m.metadata.order.id) ?? m.metadata.order
+          : null,
+      }));
+      // Only restore the active preview button on the latest assistant message if cart still has items
+      const lastMsg = histData.messages[histData.messages.length - 1];
+      if (
+        cartData.items.length > 0 &&
+        lastMsg?.role === "assistant" &&
+        lastMsg.metadata?.preview
+      ) {
+        setPreview(lastMsg.metadata.preview);
+        loadedMessages[loadedMessages.length - 1]!.preview = lastMsg.metadata.preview;
+      } else {
+        setPreview(null);
+      }
+      setMessages(loadedMessages);
 
       for (const o of ordData.orders) {
         if (o.status !== "DELIVERED" && o.status !== "CANCELLED") {
@@ -435,6 +450,7 @@ export default function HomePage() {
       );
       setCart(next);
       setPreview(null);
+      setMessages((prev) => prev.map((m) => (m.preview ? { ...m, preview: null } : m)));
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Update failed", "err");
     }
@@ -458,9 +474,15 @@ export default function HomePage() {
 
   const handleClearCart = async () => {
     if (!token) return;
-    const next = await apiRequest<CartSummary>("/api/cart", { method: "DELETE" }, token);
-    setCart(next);
-    setPreview(null);
+    try {
+      const next = await apiRequest<CartSummary>("/api/cart", { method: "DELETE" }, token);
+      setCart(next);
+      setPreview(null);
+      setMessages((prev) => prev.map((m) => (m.preview ? { ...m, preview: null } : m)));
+      showToast("Cart cleared!");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Failed to clear cart", "err");
+    }
   };
 
   const handlePreviewOrder = async () => {
