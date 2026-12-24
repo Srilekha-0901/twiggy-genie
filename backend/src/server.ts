@@ -10,15 +10,15 @@ import orderRoutes from "./routes/orders";
 import chatRoutes from "./routes/chat";
 import groupOrderRoutes from "./routes/groupOrders";
 import { detectActiveProvider } from "./agent/llmProviders";
+import { normalizeOrigin, parseOriginConfig } from "./utils/cors";
 
-export function parseAllowedOrigins(raw: string): string[] | "*" {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed === "*") return "*";
-  const origins = trimmed
-    .split(",")
-    .map((o) => o.trim().replace(/\/+$/, ""))
-    .filter(Boolean);
-  return origins.length > 0 ? origins : "*";
+export function parseAllowedOrigins(
+  raw: string,
+  isProd = CONFIG.IS_PROD
+): string[] | "*" {
+  const result = parseOriginConfig(raw, { isProd });
+  if (result.allowAll && !isProd) return "*";
+  return result.origins;
 }
 
 export function createApp() {
@@ -32,7 +32,24 @@ export function createApp() {
   ).c;
 
   const app = express();
-  const allowedOrigins = parseAllowedOrigins(CONFIG.FRONTEND_ORIGIN);
+  const originConfig = parseOriginConfig(CONFIG.FRONTEND_ORIGIN, {
+    isProd: CONFIG.IS_PROD,
+  });
+  const allowedOrigins: string[] | "*" =
+    originConfig.allowAll && !CONFIG.IS_PROD ? "*" : originConfig.origins;
+
+  if (CONFIG.IS_PROD) {
+    if (originConfig.invalidEntries.length > 0) {
+      console.warn(
+        `WARNING: Ignoring invalid FRONTEND_ORIGIN entries: ${originConfig.invalidEntries.join(", ")}`
+      );
+    }
+    if (originConfig.origins.length === 0) {
+      console.warn(
+        "WARNING: FRONTEND_ORIGIN is missing or contains no valid HTTP/HTTPS origin. Production CORS is failing closed (denying cross-origin browser requests) and group-order share_url will be omitted."
+      );
+    }
+  }
 
   app.use(
     cors({
@@ -42,8 +59,12 @@ export function createApp() {
           callback(null, true);
           return;
         }
-        const normalized = origin.trim().replace(/\/+$/, "");
-        if (allowedOrigins === "*" || allowedOrigins.includes(normalized)) {
+        if (allowedOrigins === "*") {
+          callback(null, true);
+          return;
+        }
+        const normalized = normalizeOrigin(origin);
+        if (normalized && allowedOrigins.includes(normalized)) {
           callback(null, true);
           return;
         }
@@ -124,11 +145,6 @@ export function createApp() {
 
 if (require.main === module) {
   if (CONFIG.IS_PROD) {
-    if (CONFIG.FRONTEND_ORIGIN.trim() === "*") {
-      console.warn(
-        "WARNING: FRONTEND_ORIGIN is '*'. Set it to your deployed frontend URL (comma-separated if multiple) for strict production CORS."
-      );
-    }
     if (CONFIG.JWT_SECRET === "twiggy-genie-dev-secret-change-in-prod") {
       console.warn(
         "WARNING: JWT_SECRET is using the development fallback. Set a strong secret in your production environment."

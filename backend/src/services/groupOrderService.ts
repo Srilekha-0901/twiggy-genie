@@ -3,18 +3,14 @@ import { CONFIG } from "../config";
 import { getDb } from "../db";
 import type { Diet, UserProfile } from "../types";
 import { normalizeAllergens, normalizeCity, normalizeDiet } from "../utils/normalize";
+import { getPrimaryFrontendOrigin } from "../utils/cors";
 import { addToCart } from "./cartService";
 import { getDishWithRestaurant } from "./catalogService";
 import { checkDishSafety, GuardrailError } from "./guardrails";
 
 function buildShareUrl(sharePath: string): string | undefined {
-  const raw = (CONFIG.FRONTEND_ORIGIN || "").trim();
-  if (!raw || raw === "*") return undefined;
-  const firstOrigin = raw
-    .split(",")
-    .map((o) => o.trim().replace(/\/+$/, ""))
-    .find((o) => /^https?:\/\//i.test(o));
-  return firstOrigin ? `${firstOrigin}${sharePath}` : undefined;
+  const origin = getPrimaryFrontendOrigin(CONFIG.FRONTEND_ORIGIN);
+  return origin ? `${origin}${sharePath}` : undefined;
 }
 
 interface GroupRow {

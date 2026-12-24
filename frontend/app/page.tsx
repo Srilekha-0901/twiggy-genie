@@ -32,7 +32,7 @@ import {
   X,
 } from "lucide-react";
 import {
-  API_BASE,
+  assertApiBase,
   apiRequest,
   streamGenieChat,
   type CartSummary,
@@ -133,8 +133,20 @@ export default function HomePage() {
   const subscribeToOrder = useCallback(
     (orderId: string, activeToken: string) => {
       if (sseRef.current.has(orderId)) return;
+      let baseUrl: string;
+      try {
+        baseUrl = assertApiBase();
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : "Backend API URL is not configured.",
+          "err"
+        );
+        return;
+      }
       const es = new EventSource(
-        `${API_BASE}/api/orders/${orderId}/stream?token=${encodeURIComponent(activeToken)}`
+        `${baseUrl}/api/orders/${orderId}/stream?token=${encodeURIComponent(activeToken)}`
       );
       es.onmessage = (ev) => {
         try {
@@ -163,7 +175,7 @@ export default function HomePage() {
       };
       sseRef.current.set(orderId, es);
     },
-    []
+    [showToast]
   );
 
   const loadWorkspaceData = useCallback(
@@ -741,21 +753,32 @@ export default function HomePage() {
     { id: "mcp", label: "MCP Connect", icon: Plug },
   ];
 
-  const mcpUrl = `${API_BASE}/mcp`;
-  const mcpConfigJson = JSON.stringify(
-    {
-      mcpServers: {
-        "twiggy-genie": {
-          url: mcpUrl,
-          headers: {
-            Authorization: `Bearer ${evalTokenResult?.token || token}`,
+  let mcpUrl: string | null = null;
+  let mcpConfigError: string | null = null;
+  try {
+    mcpUrl = `${assertApiBase()}/mcp`;
+  } catch (err) {
+    mcpConfigError =
+      err instanceof Error
+        ? err.message
+        : "Backend API URL is not configured.";
+  }
+  const mcpConfigJson = mcpUrl
+    ? JSON.stringify(
+        {
+          mcpServers: {
+            "twiggy-genie": {
+              url: mcpUrl,
+              headers: {
+                Authorization: `Bearer ${evalTokenResult?.token || token}`,
+              },
+            },
           },
         },
-      },
-    },
-    null,
-    2
-  );
+        null,
+        2
+      )
+    : "";
 
   return (
     <div className="flex h-screen overflow-hidden bg-[#f5f7f5]">
@@ -1425,13 +1448,19 @@ export default function HomePage() {
                 <h2 className="text-base font-bold text-[#16221b]">
                   Connect Any AI Assistant via Remote MCP
                 </h2>
-                <p className="mt-1 text-xs text-[#5c6e63]">
-                  Twiggy exposes a stateless Streamable HTTP MCP server at{" "}
-                  <code className="rounded bg-[#eef3ef] px-1.5 py-0.5 text-[#155d3b]">
-                    {mcpUrl}
-                  </code>{" "}
-                  authenticated per user via Bearer token.
-                </p>
+                {mcpConfigError ? (
+                  <div className="mt-3 rounded-xl border border-[#fecdd3] bg-[#fff1f2] p-3 text-xs font-medium text-[#be123c]">
+                    {mcpConfigError}
+                  </div>
+                ) : (
+                  <p className="mt-1 text-xs text-[#5c6e63]">
+                    Twiggy exposes a stateless Streamable HTTP MCP server at{" "}
+                    <code className="rounded bg-[#eef3ef] px-1.5 py-0.5 text-[#155d3b]">
+                      {mcpUrl}
+                    </code>{" "}
+                    authenticated per user via Bearer token.
+                  </p>
+                )}
 
                 <div className="mt-4 flex flex-wrap gap-2">
                   <button
@@ -1444,8 +1473,9 @@ export default function HomePage() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => copyText("config", mcpConfigJson)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#d4e5da] bg-[#f4f9f6] px-4 py-2 text-xs font-semibold text-[#155d3b]"
+                    disabled={!mcpConfigJson}
+                    onClick={() => mcpConfigJson && copyText("config", mcpConfigJson)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#d4e5da] bg-[#f4f9f6] px-4 py-2 text-xs font-semibold text-[#155d3b] disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {copiedKey === "config" ? (
                       <Check className="h-3.5 w-3.5" />
@@ -1456,9 +1486,11 @@ export default function HomePage() {
                   </button>
                 </div>
 
-                <pre className="mt-4 overflow-x-auto rounded-xl bg-[#0e291e] p-4 font-mono text-[11px] leading-relaxed text-[#c6f6d5]">
-                  {mcpConfigJson}
-                </pre>
+                {mcpConfigJson && (
+                  <pre className="mt-4 overflow-x-auto rounded-xl bg-[#0e291e] p-4 font-mono text-[11px] leading-relaxed text-[#c6f6d5]">
+                    {mcpConfigJson}
+                  </pre>
+                )}
               </div>
 
               <div className="rounded-2xl border border-[#dfe7e1] bg-white p-6 shadow-sm">

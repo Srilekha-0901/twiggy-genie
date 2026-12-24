@@ -6,7 +6,7 @@ const RAW_API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "")
 export const API_BASE =
   RAW_API_URL || (process.env.NODE_ENV === "production" ? "" : "http://localhost:5000");
 
-function assertApiBase(): string {
+export function assertApiBase(): string {
   if (!API_BASE) {
     throw new Error(
       "Backend API URL is not configured. Set NEXT_PUBLIC_API_URL in your deployment environment."

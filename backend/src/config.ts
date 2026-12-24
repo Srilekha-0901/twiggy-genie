@@ -3,6 +3,11 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
+const BACKEND_ROOT =
+  path.basename(path.resolve(__dirname, "..")) === "dist"
+    ? path.resolve(__dirname, "..", "..")
+    : path.resolve(__dirname, "..");
+
 export const CONFIG = {
   NODE_ENV: process.env.NODE_ENV || "development",
   IS_PROD: process.env.NODE_ENV === "production",
@@ -16,10 +21,10 @@ export const CONFIG = {
   FREE_DELIVERY_ABOVE: 499,
   TAX_RATE: 0.05, // 5% GST
   DATA_DIR: path.resolve(
-    process.env.DATA_DIR || path.join(__dirname, "..", "..", "data", "twiggy_genie_v1")
+    process.env.DATA_DIR || path.join(BACKEND_ROOT, "..", "data", "twiggy_genie_v1")
   ),
   DB_PATH: path.resolve(
-    process.env.DB_PATH || path.join(__dirname, "..", "data", "twiggy.db")
+    process.env.DB_PATH || path.join(BACKEND_ROOT, "data", "twiggy.db")
   ),
   // Optional LLM API keys (auto-detected in order)
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || "",
