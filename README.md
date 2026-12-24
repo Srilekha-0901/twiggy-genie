@@ -95,27 +95,100 @@ Every safety rule is enforced **in server code** (not just prompts):
 
 ---
 
-## Features Checklist
+## Features Status
 
-- **M1–M6 (All Mandatory):** Auth & profiles, Commerce API + ETA + lifecycle simulator, Remote Streamable HTTP MCP server, multi-turn Genie agent with clarifying questions & confirmations, code-enforced guardrails, reproducible eval script across all 40 sample intents.
-- **G1–G3 (Good to Have):** SSE streaming replies with expandable tool-call trace pills, preference memory (`"Your usual from ...?"`), live SSE order tracking pushed directly into Genie chat.
-- **Bonus:** Voice ordering (Web Speech API mic input + spoken replies toggle), **Hinglish** understanding & replies, **Group Orders** via public shareable `/group/[code]` link locked to host diet/allergens, and **time-of-day + city weather** contextual suggestions.
+| Area | Status | Notes |
+|---|---|---|
+| **M1** Auth & user profiles | Complete | JWT + bcrypt, signup/login/demo, `/api/eval/token`, diet/allergen/city/budget editing |
+| **M2** Commerce API, ETA & simulator | Complete | 120 restaurants, 3,000 dishes, Haversine ETA, closed-kitchen & unavailable-dish blocking, lifecycle simulator |
+| **M3** Remote Streamable HTTP MCP (`/mcp`) | Complete | Stateless `/mcp`, Bearer JWT per user, 10 tools verified end-to-end with `@modelcontextprotocol/sdk` |
+| **M4** Multi-turn Genie agent | Complete | Clarifying questions, edits, strict payable budget, preview-before-order; deterministic engine verified (live LLM key not configured locally) |
+| **M5** Code-enforced guardrails | Complete | Diet, allergen alias normalization, closed restaurant, unavailable dish, `confirmation_id` SHA-256 cart hash, `> ₹2,000` re-confirm, injection sanitizer |
+| **M6** Evaluation suite | Complete | 40/40 intents passing on `deterministic-mcp-v1` (live LLM eval pending API key) |
+| **G1–G3** Streaming traces, memory, SSE | Complete | SSE chat + tool trace pills, `"Your usual from ...?"`, live order status push via `/api/orders/:id/stream` |
+| **Bonus** Voice, Hinglish, Group Orders, Context | Complete | Web Speech API, Hinglish parsing, shareable `/group/[code]` with atomic host cart import, IST meal/city suggestions |
+| **Deployment** Live hosting | Pending | `render.yaml` & production CORS/build guards are ready; live Render/Vercel URLs not yet deployed/configured in this repo |
 
 ---
 
-## Eval Results (M6)
+## Environment Variables
+
+Templates are provided in [backend/.env.example](./backend/.env.example) and [frontend/.env.example](./frontend/.env.example). Never commit `.env` or `.env.local` files.
+
+### Backend (`backend/.env`)
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `PORT` | No | `5000` | HTTP port for API and `/mcp` |
+| `JWT_SECRET` | **Prod** | dev fallback | Signing secret for Bearer JWT tokens (auto-generated on Render via `render.yaml`) |
+| `FRONTEND_ORIGIN` | **Prod** | `*` | Allowed CORS origin(s), comma-separated (e.g. `https://your-app.vercel.app`) |
+| `ORDER_STEP_SECONDS` | No | `12` | Seconds between simulated order lifecycle transitions |
+| `CONFIRMATION_TTL_MS` | No | `600000` | `confirmation_id` expiration TTL in milliseconds (10 min) |
+| `DB_PATH` | No | `backend/data/twiggy.db` | Optional override for SQLite database path |
+| `DATA_DIR` | No | `data/twiggy_genie_v1` | Optional override for seed dataset directory |
+| `GEMINI_API_KEY` / `GEMINI_MODEL` | No | unset / `gemini-2.5-flash` | Optional Gemini LLM provider (auto-detected first) |
+| `GROQ_API_KEY` / `GROQ_MODEL` | No | unset / `llama-3.3-70b-versatile` | Optional Groq LLM provider |
+| `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | No | unset / `google/gemini-2.5-flash` | Optional OpenRouter LLM provider |
+| `OPENAI_API_KEY` / `OPENAI_MODEL` | No | unset / `gpt-4o-mini` | Optional OpenAI LLM provider |
+
+### Frontend (`frontend/.env.local`)
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `NEXT_PUBLIC_API_URL` | **Prod** | `http://localhost:5000` (dev only) | Backend base URL baked in at build time; production builds require this explicitly |
+
+---
+
+## Eval & Test Results (Verified 2026-12-24)
 
 Run reproducibly with:
 ```bash
-cd backend && npm run eval
+cd backend
+npm test          # Runs integration.test.ts (8 tests)
+npm run eval      # Runs all 40 sample intents end-to-end
+npm run build     # TypeScript compile check (tsc)
 ```
+
+To run **all 13 backend test suites** (PowerShell, isolated temp SQLite DB):
+```powershell
+cd backend
+$env:DB_PATH = Join-Path $env:TEMP "twiggy_test.db"
+Get-ChildItem tests\*.test.ts | Sort-Object Name | ForEach-Object { npx tsx $_.FullName }
+Remove-Item -ErrorAction SilentlyContinue $env:DB_PATH, "$($env:DB_PATH)-wal", "$($env:DB_PATH)-shm"
+```
+
+### Actual Automated Test Results
+
+| Suite | Result | Checks |
+|---|---|---|
+| `agent_quality.test.ts` | PASS | 10/10 |
+| `commerce_api.test.ts` | PASS | 16/16 |
+| `confirmation_safety.test.ts` | PASS | 12/12 |
+| `group_orders.test.ts` | PASS | 13/13 |
+| `guardrails_verification.test.ts` | PASS | 14/14 |
+| `integration.test.ts` | PASS | 8/8 |
+| `llm_resilience.test.ts` (mocked LLM) | PASS | 9/9 |
+| `mcp_audit.test.ts` | PASS | 11/11 |
+| `order_lifecycle.test.ts` | PASS | 12/12 |
+| `persistence_restart.test.ts` | PASS | All passed (0 failed) |
+| `remaining_issues.test.ts` | PASS | 6/6 |
+| `strict_budget_qty.test.ts` | PASS | 9/9 |
+| `task2_search_ordering.test.ts` | PASS | 7/7 |
+| **Total Backend Suites** | **PASS** | **13/13 suites passed** |
+| **Backend `tsc` build** | **PASS** | Exit 0 |
+| **Frontend `tsc --noEmit`** | **PASS** | Exit 0 |
+| **Frontend `eslint`** | **PASS** | Exit 0 |
+| **Frontend `next build`** | **PASS** | Exit 0 |
+| **Live Browser UI E2E (`localhost:3000`)** | **PASS** | Auth, search, menu guardrails, cart, checkout, tracking, cancel, chat clarification; 0 console errors |
+
+### 40-Intent Evaluation Report (M6)
 
 Full report saved to `backend/evals/eval_results.json`. Evaluated on **all 40 intents** from `data/twiggy_genie_v1/intents.json`:
 
 | Run | Provider / Model | Task Success | Constraint Violations | Avg Tool Calls | Avg Latency | Cost (USD) |
 |---|---|---|---|---|---|---|
 | Initial run | `fallback / deterministic-mcp-v1` | **38/40 (95.0%)** | 2 (5.0%) | 2.28 | 19 ms | $0.00000 |
-| **After fix** | **`fallback / deterministic-mcp-v1`** | **40/40 (100.0%)** | **0 (0.0%)** | **2.38** | **34 ms** | **$0.00000** |
+| **Latest run (2026-12-24)** | **`fallback / deterministic-mcp-v1`** | **40/40 (100.0%)** | **0 (0.0%)** | **2.38** | **20 ms** | **$0.00000** |
 
 > **Honesty note:** No external LLM API key was configured in the local run environment, so the numbers above reflect the built-in `deterministic-mcp-v1` fallback engine executing the real MCP tool pipeline and SQLite guardrails end-to-end. **Live LLM evaluation has not been performed yet.** Set `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY` in `backend/.env` and re-run `npm run eval` to benchmark any live LLM provider with token & cost reporting.
 
@@ -124,6 +197,17 @@ Full report saved to `backend/evals/eval_results.json`. Evaluated on **all 40 in
   **Fix:** Strip price/ETA/budget clauses before parsing quantities and enforce trailing word boundaries on quantity digits.
 - **Intent #01 (`"order something spicy under 300 that arrives in 30 minutes"`):** The named-restaurant regex `/(?:from|at)\s+([A-Za-z][A-Za-z\s]+\d+)/i` matched `"at arrives in 30"` inside `"that arrives in 30"`.  
   **Fix:** Require word boundary `\b(?:from|at)\b` and capitalized restaurant name pattern.
+
+---
+
+## AI Usage Log
+
+| Area | How AI Was Used | Verification Performed |
+|---|---|---|
+| Architecture & Scaffolding | Assisted with Express API, MCP Streamable HTTP server, Next.js UI, and SQLite schema design | Reviewed source files, ran TypeScript compilation & ESLint |
+| Guardrails & Security | Assisted with code-enforced allergen/diet checks, SHA-256 `confirmation_id` gates, and prompt-injection sanitizer | Verified by `guardrails_verification.test.ts`, `confirmation_safety.test.ts`, and `mcp_audit.test.ts` |
+| Regression Tests & Eval | Assisted with drafting automated test suites and fixing parser bugs surfaced by the 40-intent eval | Re-ran all 13 backend suites (13/13 pass) and 40-intent eval (40/40 pass) |
+| Final Audit & Fixes (2026-12-24) | Performed full codebase, MCP, backend, frontend, docs, and security audit; fixed group-order `NaN` quantity check, mobile cart drawer auto-close, unavailable-dish button blocking, and finalized-group UI banner | Verified via live `/mcp` probe, live browser UI test, backend tests, `tsc`, `eslint`, and `next build` |
 
 ---
 

@@ -571,8 +571,9 @@ export default function HomePage() {
         token
       );
       setPreview(null);
+      setMobileCartOpen(false);
       setCart(await apiRequest<CartSummary>("/api/cart", {}, token));
-      setOrders((prev) => [order, ...prev]);
+      setOrders((prev) => (prev.some((o) => o.id === order.id) ? prev : [order, ...prev]));
       subscribeToOrder(order.id, token);
       showToast(`Order ${order.id} placed!`);
       setTab("orders");
@@ -1560,7 +1561,10 @@ export default function HomePage() {
             <div className="flex-1 space-y-2.5 overflow-y-auto p-5">
               {selectedRest.dishes.map((d) => {
                 const blocked =
-                  !d.restaurant_is_open || !d.diet_allowed || !d.allergen_safe;
+                  !d.restaurant_is_open ||
+                  !d.diet_allowed ||
+                  !d.allergen_safe ||
+                  d.is_available === false;
                 return (
                   <div
                     key={d.id}

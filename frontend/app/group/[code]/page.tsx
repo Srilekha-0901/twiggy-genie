@@ -124,6 +124,11 @@ function GroupOrderContent() {
 
         {group && (
           <>
+            {group.status !== "OPEN" && (
+              <div className="rounded-xl border border-[#fde68a] bg-[#fffbeb] p-3 text-xs font-medium text-[#92400e]">
+                This group order is {group.status.toLowerCase()} and no longer accepts new items.
+              </div>
+            )}
             <div className="rounded-2xl bg-[#0e291e] p-6 text-white shadow-md">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
@@ -179,11 +184,12 @@ function GroupOrderContent() {
                         </span>
                         <button
                           type="button"
+                          disabled={group.status !== "OPEN"}
                           onClick={() => handleAdd(d.id)}
-                          className="inline-flex items-center gap-1 rounded-xl bg-[#155d3b] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0f452c]"
+                          className="inline-flex items-center gap-1 rounded-xl bg-[#155d3b] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0f452c] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <Plus className="h-3.5 w-3.5" />
-                          Add
+                          {group.status === "OPEN" ? "Add" : "Closed"}
                         </button>
                       </div>
                     </div>

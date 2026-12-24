@@ -66,6 +66,7 @@ export interface DishView {
   prep_minutes: number;
   eta_minutes: number;
   rating: number;
+  is_available?: boolean;
   diet_allowed: boolean;
   allergen_safe: boolean;
   blocked_reasons: string[];

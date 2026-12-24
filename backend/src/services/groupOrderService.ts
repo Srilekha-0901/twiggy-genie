@@ -165,7 +165,13 @@ export function addGroupOrderItem(
     throw new GuardrailError(safety.violations, 400);
   }
 
-  const qty = Math.max(1, Math.min(20, Math.floor(input.quantity ?? 1)));
+  const rawQty = Number(input.quantity ?? 1);
+  if (!Number.isFinite(rawQty) || rawQty < 1) {
+    throw Object.assign(new Error("Quantity must be a positive number"), {
+      status: 400,
+    });
+  }
+  const qty = Math.max(1, Math.min(20, Math.floor(rawQty)));
   const db = getDb();
   db.prepare(`
     INSERT INTO group_order_items (id, group_code, participant_name, dish_id, quantity, added_at)

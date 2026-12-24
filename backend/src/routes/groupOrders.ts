@@ -61,10 +61,14 @@ router.post("/group-orders/:code/items", (req: Request, res: Response) => {
     if (!dish_id || typeof dish_id !== "string") {
       return res.status(400).json({ error: "dish_id is required" });
     }
+    const parsedQty = quantity === undefined || quantity === null ? 1 : Number(quantity);
+    if (!Number.isFinite(parsedQty) || parsedQty < 1) {
+      return res.status(400).json({ error: "quantity must be a positive number" });
+    }
     const group = addGroupOrderItem(String(req.params.code), {
       participant_name: typeof participant_name === "string" ? participant_name : "Friend",
       dish_id,
-      quantity: quantity ? Number(quantity) : 1,
+      quantity: parsedQty,
     });
     return res.status(201).json({ group });
   } catch (err) {
