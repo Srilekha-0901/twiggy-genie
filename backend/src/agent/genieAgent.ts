@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { getDb } from "../db";
 import { executeTool } from "../mcp/tools";
 import { getCart } from "../services/cartService";
+import type { GroupOrderView } from "../services/groupOrderService";
 import type {
   CartSummary,
   OrderPreview,
@@ -38,6 +39,7 @@ export interface StoredChatMessage {
   metadata?: {
     preview?: OrderPreview | null;
     order?: OrderRecord | null;
+    groupOrder?: GroupOrderView | null;
     highValueWarned?: boolean;
     provider?: string;
     model?: string;
@@ -118,6 +120,7 @@ export interface AgentStreamCallbacks {
   onDelta?: (chunk: string) => void;
   onCart?: (cart: CartSummary) => void;
   onOrder?: (order: OrderRecord) => void;
+  onGroupOrder?: (groupOrder: GroupOrderView) => void;
   onPreview?: (preview: OrderPreview | null) => void;
 }
 
@@ -242,6 +245,7 @@ export async function runGenieTurn(
       mutated: false,
       preview: ctx.lastPreview,
       order: null as OrderRecord | null,
+      groupOrder: null as GroupOrderView | null,
       highValueWarned: ctx.highValueWarned,
       guardrailTriggered: false,
       totalIn: 0,
@@ -317,11 +321,15 @@ export async function runGenieTurn(
   if (output.order) {
     callbacks.onOrder?.(output.order);
   }
+  if (output.groupOrder) {
+    callbacks.onGroupOrder?.(output.groupOrder);
+  }
 
   if (options.persist !== false) {
     saveMessage(user.id, "assistant", output.reply, output.toolTraces, {
       preview: output.preview,
       order: output.order,
+      groupOrder: output.groupOrder ?? null,
       highValueWarned: output.highValueWarned,
       provider: output.provider,
       model: output.model,
@@ -336,6 +344,7 @@ interface LoopMutableState {
   mutated: boolean;
   preview: OrderPreview | null;
   order: OrderRecord | null;
+  groupOrder: GroupOrderView | null;
   highValueWarned: boolean;
   guardrailTriggered: boolean;
   totalIn: number;
@@ -409,6 +418,8 @@ async function runLlmToolLoop(
         state.highValueWarned = false;
       } else if (tc.name === "cancel_order") {
         state.order = res.data as OrderRecord;
+      } else if (tc.name === "create_group_order") {
+        state.groupOrder = res.data as GroupOrderView;
       }
 
       messages.push({
@@ -427,6 +438,7 @@ async function runLlmToolLoop(
     cart: getCart(user),
     preview: state.preview,
     order: state.order,
+    groupOrder: state.groupOrder,
     highValueWarned:
       state.highValueWarned ||
       Boolean(state.preview?.requires_high_value_confirmation),

@@ -425,6 +425,9 @@ export default function HomePage() {
           );
           subscribeToOrder(newOrder.id, token);
         },
+        onGroupOrder: (group) => {
+          setGroupModal(group);
+        },
         onDone: (meta) => {
           completed = true;
           setMessages((prev) =>
@@ -1460,7 +1463,7 @@ export default function HomePage() {
 
               <div className="rounded-2xl border border-[#dfe7e1] bg-white p-6 shadow-sm">
                 <h3 className="text-sm font-bold text-[#16221b]">
-                  Exposed MCP Tools (10 total)
+                  Exposed MCP Tools (11 total)
                 </h3>
                 <div className="mt-3 grid gap-2 sm:grid-cols-2">
                   {[
@@ -1474,6 +1477,7 @@ export default function HomePage() {
                     ["place_order", "Requires valid confirmation_id (+ ₹2k confirm)"],
                     ["track_order", "Live PLACED → DELIVERED status"],
                     ["cancel_order", "Cancel before out for delivery"],
+                    ["create_group_order", "Create shared group order & invite link"],
                   ].map(([name, desc]) => (
                     <div
                       key={name}

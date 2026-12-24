@@ -247,6 +247,7 @@ export interface StreamHandlers {
   onCart: (cart: CartSummary) => void;
   onPreview: (preview: OrderPreview | null) => void;
   onOrder: (order: OrderRecord) => void;
+  onGroupOrder?: (groupOrder: GroupOrderView) => void;
   onDone: (meta: { provider: string; model: string; reply: string }) => void;
   onError: (err: string) => void;
 }
@@ -267,6 +268,7 @@ function dispatchSseBlock(block: string, handlers: StreamHandlers): void {
     else if (event === "cart") handlers.onCart(parsed);
     else if (event === "preview") handlers.onPreview(parsed);
     else if (event === "order") handlers.onOrder(parsed);
+    else if (event === "group_order") handlers.onGroupOrder?.(parsed);
     else if (event === "done") handlers.onDone(parsed);
     else if (event === "error") handlers.onError(parsed.error || "Unknown error");
   } catch {

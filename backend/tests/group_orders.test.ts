@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createApp } from "../src/server";
 import { getDb } from "../src/db";
 import { stopAllOrderSimulations } from "../src/services/orderService";
@@ -437,6 +439,143 @@ async function runTests() {
         .prepare("SELECT status FROM group_orders WHERE code = ?")
         .get(g.code) as { status: string };
       assert.equal(statusRow.status, "OPEN");
+    });
+
+    await test("14. Genie chat group-order prompt invokes ONLY create_group_order (no cart/menu/preview)", async () => {
+      const host = await mint("veg", ["peanut"], "Mumbai");
+      const chatRes = await fetch(`${baseUrl}/api/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${host.token}`,
+        },
+        body: JSON.stringify({
+          stream: false,
+          message:
+            "Start a group order for my office lunch in Bengaluru. Create a group order and share an invitation link so my colleagues can join and add their food items.",
+        }),
+      });
+      assert.equal(chatRes.status, 200);
+      const data = (await chatRes.json()) as {
+        reply: string;
+        toolTraces: { tool: string }[];
+        cart: { item_count: number };
+        preview: unknown;
+        groupOrder: {
+          code: string;
+          title: string;
+          city: string;
+          diet_lock: string;
+          blocked_allergens: string[];
+          status: string;
+          share_path: string;
+        } | null;
+      };
+      assert.deepEqual(
+        data.toolTraces.map((t) => t.tool),
+        ["create_group_order"],
+        `Expected ONLY create_group_order, got: ${JSON.stringify(data.toolTraces.map((t) => t.tool))}`
+      );
+      assert.ok(data.groupOrder, "groupOrder payload should be returned");
+      assert.equal(data.groupOrder.title, "Office Lunch");
+      assert.equal(data.groupOrder.city, "Bengaluru");
+      assert.equal(data.groupOrder.diet_lock, "veg");
+      assert.deepEqual(data.groupOrder.blocked_allergens, ["peanut"]);
+      assert.equal(data.groupOrder.status, "OPEN");
+      assert.equal(data.groupOrder.share_path, `/group/${data.groupOrder.code}`);
+      assert.equal(data.cart.item_count, 0, "Host cart must stay empty when creating group order");
+      assert.equal(data.preview, null, "Must not create an order preview for group order creation");
+      assert.ok(data.reply.includes(data.groupOrder.code));
+      assert.ok(data.reply.includes(`/group/${data.groupOrder.code}`));
+
+      // Confirm SSE stream also emits group_order event
+      const sseRes = await fetch(`${baseUrl}/api/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Authorization: `Bearer ${host.token}`,
+        },
+        body: JSON.stringify({
+          stream: true,
+          message: "Create a team lunch group order in Pune",
+        }),
+      });
+      assert.equal(sseRes.status, 200);
+      const sseText = await sseRes.text();
+      assert.ok(sseText.includes("event: group_order"), "SSE should emit group_order event");
+      assert.ok(sseText.includes('"city":"Pune"'), "SSE group_order should use parsed city Pune");
+    });
+
+    await test("15. Bulk individual order ('order 10 paneer biryanis for the office') does NOT trigger group order", async () => {
+      const u = await mint("veg", [], "Pune");
+      const chatRes = await fetch(`${baseUrl}/api/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${u.token}`,
+        },
+        body: JSON.stringify({
+          stream: false,
+          message: "order 10 paneer biryanis for the office",
+        }),
+      });
+      assert.equal(chatRes.status, 200);
+      const data = (await chatRes.json()) as {
+        toolTraces: { tool: string }[];
+        groupOrder: unknown;
+      };
+      assert.equal(
+        data.toolTraces.some((t) => t.tool === "create_group_order"),
+        false,
+        "Bulk individual order must NOT call create_group_order"
+      );
+      assert.equal(data.groupOrder ?? null, null);
+    });
+
+    await test("16. MCP Streamable HTTP tools/call create_group_order works & isolates host cart", async () => {
+      const host = await mint("jain", ["dairy"], "Bengaluru");
+      const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+        requestInit: { headers: { Authorization: `Bearer ${host.token}` } },
+      });
+      const client = new Client({ name: "group-mcp-test", version: "1.0.0" });
+      await client.connect(transport);
+      try {
+        const listed = await client.listTools();
+        assert.ok(
+          listed.tools.some((t) => t.name === "create_group_order"),
+          "create_group_order must be exposed in MCP tools/list"
+        );
+
+        const res = await client.callTool({
+          name: "create_group_order",
+          arguments: { title: "MCP Office Lunch", city: "Hyderabad" },
+        });
+        assert.equal(Boolean(res.isError), false);
+        const grp = JSON.parse((res.content as { text: string }[])[0]!.text) as {
+          code: string;
+          title: string;
+          city: string;
+          diet_lock: string;
+          blocked_allergens: string[];
+          share_path: string;
+          status: string;
+        };
+        assert.equal(grp.title, "MCP Office Lunch");
+        assert.equal(grp.city, "Hyderabad");
+        assert.equal(grp.diet_lock, "jain");
+        assert.deepEqual(grp.blocked_allergens, ["dairy"]);
+        assert.equal(grp.status, "OPEN");
+        assert.equal(grp.share_path, `/group/${grp.code}`);
+
+        const cartRes = await client.callTool({ name: "view_cart", arguments: {} });
+        const cart = JSON.parse((cartRes.content as { text: string }[])[0]!.text) as {
+          item_count: number;
+        };
+        assert.equal(cart.item_count, 0);
+      } finally {
+        await transport.close();
+      }
     });
 
     console.log(`\nAll ${passed} group order tests PASSED!\n`);

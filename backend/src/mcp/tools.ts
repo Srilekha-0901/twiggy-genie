@@ -7,6 +7,7 @@ import {
   updateCartQuantity,
 } from "../services/cartService";
 import { getMenu, searchRestaurants } from "../services/catalogService";
+import { createGroupOrder } from "../services/groupOrderService";
 import { GuardrailError } from "../services/guardrails";
 import {
   cancelOrder,
@@ -80,6 +81,19 @@ export const TrackOrderSchema = z.object({
 
 export const CancelOrderSchema = z.object({
   order_id: z.string().describe("Order ID to cancel"),
+});
+
+export const CreateGroupOrderSchema = z.object({
+  title: z.string().optional().describe("Title for the group order, e.g. Office Lunch"),
+  city: z.string().optional().describe("City for the group order (defaults to host profile city)"),
+  diet_lock: z
+    .enum(["veg", "jain", "eggetarian", "nonveg"])
+    .optional()
+    .describe("Optional diet lock override (defaults to host profile diet)"),
+  blocked_allergens: z
+    .array(z.string())
+    .optional()
+    .describe("Optional blocked allergen list override (defaults to host profile allergens)"),
 });
 
 export interface ToolDefinition {
@@ -229,6 +243,27 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       required: ["order_id"],
     },
   },
+  {
+    name: "create_group_order",
+    description:
+      "Create a shared group order (e.g. office lunch, team order, group cart) locked to the host's diet and allergen rules, returning a unique group code and shareable invitation link so colleagues or friends can join and add items without modifying the host's cart yet. Use this instead of search_restaurants/get_menu/add_to_cart when the user asks to start a group order or share an invite link.",
+    schema: CreateGroupOrderSchema,
+    jsonParameters: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        city: { type: "string" },
+        diet_lock: {
+          type: "string",
+          enum: ["veg", "jain", "eggetarian", "nonveg"],
+        },
+        blocked_allergens: {
+          type: "array",
+          items: { type: "string" },
+        },
+      },
+    },
+  },
 ];
 
 export async function executeTool(
@@ -339,6 +374,20 @@ export async function executeTool(
         return {
           data: order,
           summary: `Order ${order.id}: ${order.status}`,
+        };
+      }
+
+      case "create_group_order": {
+        const args = CreateGroupOrderSchema.parse(rawArgs);
+        const group = createGroupOrder(user, {
+          title: args.title,
+          city: args.city,
+          diet_lock: args.diet_lock,
+          blocked_allergens: args.blocked_allergens,
+        });
+        return {
+          data: group,
+          summary: `Created group order ${group.code} (${group.title}, ${group.city}) — invite link: ${group.share_url || group.share_path}`,
         };
       }
 

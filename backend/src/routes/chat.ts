@@ -65,6 +65,7 @@ router.post("/chat", requireAuth, async (req: AuthenticatedRequest, res: Respons
       onCart: (cart) => emit("cart", cart),
       onPreview: (preview) => emit("preview", preview),
       onOrder: (order) => emit("order", order),
+      onGroupOrder: (groupOrder) => emit("group_order", groupOrder),
     });
 
     emit("done", {
@@ -73,6 +74,7 @@ router.post("/chat", requireAuth, async (req: AuthenticatedRequest, res: Respons
       provider: output.provider,
       model: output.model,
       guardrailTriggered: output.guardrailTriggered,
+      groupOrder: output.groupOrder ?? null,
     });
   } catch (err) {
     emit("error", {

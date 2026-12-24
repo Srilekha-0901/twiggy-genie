@@ -1,10 +1,21 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { CONFIG } from "../config";
 import { getDb } from "../db";
 import type { Diet, UserProfile } from "../types";
-import { normalizeAllergens, normalizeDiet } from "../utils/normalize";
+import { normalizeAllergens, normalizeCity, normalizeDiet } from "../utils/normalize";
 import { addToCart } from "./cartService";
 import { getDishWithRestaurant } from "./catalogService";
 import { checkDishSafety, GuardrailError } from "./guardrails";
+
+function buildShareUrl(sharePath: string): string | undefined {
+  const raw = (CONFIG.FRONTEND_ORIGIN || "").trim();
+  if (!raw || raw === "*") return undefined;
+  const firstOrigin = raw
+    .split(",")
+    .map((o) => o.trim().replace(/\/+$/, ""))
+    .find((o) => /^https?:\/\//i.test(o));
+  return firstOrigin ? `${firstOrigin}${sharePath}` : undefined;
+}
 
 interface GroupRow {
   code: string;
@@ -35,6 +46,7 @@ export interface GroupOrderView {
   blocked_allergens: string[];
   status: string;
   share_path: string;
+  share_url?: string;
   items: {
     id: string;
     participant_name: string;
@@ -53,19 +65,19 @@ export function createGroupOrder(
   host: UserProfile,
   input: {
     title?: string;
+    city?: string;
     diet_lock?: string | null;
     blocked_allergens?: string[];
   } = {}
 ): GroupOrderView {
   const code = randomBytes(4).toString("hex").toUpperCase();
   const title = input.title?.trim() || `${host.name}'s Group Order`;
-  const dietLock = input.diet_lock
-    ? normalizeDiet(input.diet_lock)
-    : host.diet;
-  const blockedAllergens =
-    input.blocked_allergens !== undefined
-      ? normalizeAllergens(input.blocked_allergens)
-      : host.allergens;
+  const city = (input.city ? normalizeCity(input.city) : null) ?? host.city;
+  const dietLock =
+    (input.diet_lock ? normalizeDiet(input.diet_lock) : null) ?? host.diet;
+  const blockedAllergens = Array.isArray(input.blocked_allergens)
+    ? normalizeAllergens(input.blocked_allergens)
+    : host.allergens;
 
   const db = getDb();
   db.prepare(`
@@ -75,7 +87,7 @@ export function createGroupOrder(
     code,
     host.id,
     title,
-    host.city,
+    city,
     dietLock,
     JSON.stringify(blockedAllergens),
     new Date().toISOString()
@@ -129,6 +141,7 @@ export function getGroupOrder(code: string): GroupOrderView {
     blocked_allergens: JSON.parse(row.blocked_allergens_json || "[]") as string[],
     status: row.status,
     share_path: `/group/${row.code}`,
+    share_url: buildShareUrl(`/group/${row.code}`),
     items,
     total: Math.round(total * 100) / 100,
     created_at: row.created_at,

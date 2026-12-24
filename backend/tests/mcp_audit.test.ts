@@ -154,8 +154,8 @@ async function run() {
     }[] = [];
 
     await runCase(
-      "2. tools/list returns all 8 mandatory + 2 helper tools",
-      "10 tools including search_restaurants, get_menu, add_to_cart, view_cart, preview_order, place_order, track_order, cancel_order",
+      "2. tools/list returns all 8 mandatory + 3 helper tools",
+      "11 tools including search_restaurants, get_menu, add_to_cart, view_cart, preview_order, place_order, track_order, cancel_order, create_group_order",
       async () => {
         const res = await connA.client.listTools();
         listedTools = res.tools as typeof listedTools;
@@ -169,6 +169,7 @@ async function run() {
           "place_order",
           "track_order",
           "cancel_order",
+          "create_group_order",
         ];
         for (const r of required) {
           assert.ok(names.includes(r), `Missing required tool: ${r}`);
@@ -180,7 +181,7 @@ async function run() {
     // 3. Every tool has valid name, description, and JSON input schema
     await runCase(
       "3. Every tool has name, description, and valid JSON inputSchema",
-      "All 10 tools have non-empty description, inputSchema.type='object', properties, and correct required fields",
+      "All 11 tools have non-empty description, inputSchema.type='object', properties, and correct required fields",
       async () => {
         const expectedRequired: Record<string, string[]> = {
           get_menu: ["restaurant_id"],

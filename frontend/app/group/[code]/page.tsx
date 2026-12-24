@@ -27,7 +27,7 @@ function GroupOrderContent() {
       const res = await apiRequest<{
         group: GroupOrderView;
         available_dishes: DishView[];
-      }>(`/api/group-orders/${code}`);
+      }>(`/api/group-orders/${encodeURIComponent(code)}`);
       setGroup(res.group);
       setDishes(res.available_dishes);
       setError("");
@@ -41,15 +41,28 @@ function GroupOrderContent() {
   useEffect(() => {
     if (!code) return;
     let cancelled = false;
+    const encodedCode = encodeURIComponent(code);
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const stopPolling = () => {
+      if (interval !== null) {
+        clearInterval(interval);
+        interval = null;
+      }
+    };
+
     apiRequest<{
       group: GroupOrderView;
       available_dishes: DishView[];
-    }>(`/api/group-orders/${code}`)
+    }>(`/api/group-orders/${encodedCode}`)
       .then((res) => {
         if (cancelled) return;
         setGroup(res.group);
         setDishes(res.available_dishes);
         setError("");
+        if (res.group.status !== "OPEN") {
+          stopPolling();
+        }
       })
       .catch((err) => {
         if (cancelled) return;
@@ -57,15 +70,18 @@ function GroupOrderContent() {
       });
 
     // Keep the group basket synchronized across participants while OPEN
-    const interval = setInterval(() => {
+    interval = setInterval(() => {
       apiRequest<{
         group: GroupOrderView;
         available_dishes: DishView[];
-      }>(`/api/group-orders/${code}`)
+      }>(`/api/group-orders/${encodedCode}`)
         .then((res) => {
           if (cancelled) return;
           setGroup(res.group);
           setDishes(res.available_dishes);
+          if (res.group.status !== "OPEN") {
+            stopPolling();
+          }
         })
         .catch(() => {
           // transient polling failure; keep current view until user retries
@@ -74,16 +90,17 @@ function GroupOrderContent() {
 
     return () => {
       cancelled = true;
-      clearInterval(interval);
+      stopPolling();
     };
   }, [code]);
 
   const handleAdd = async (dishId: string) => {
+    if (!code || (group && group.status !== "OPEN")) return;
     setNotice("");
     setError("");
     try {
       const res = await apiRequest<{ group: GroupOrderView }>(
-        `/api/group-orders/${code}/items`,
+        `/api/group-orders/${encodeURIComponent(code)}/items`,
         {
           method: "POST",
           body: JSON.stringify({

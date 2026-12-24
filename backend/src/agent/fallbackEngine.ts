@@ -1,6 +1,7 @@
 import { CONFIG } from "../config";
 import { calculatePayableBreakdown, getCart } from "../services/cartService";
 import { searchSafeDishes } from "../services/catalogService";
+import type { GroupOrderView } from "../services/groupOrderService";
 import { invalidatePreviewConfirmation, listOrders } from "../services/orderService";
 import { getUsualOrderSuggestion } from "../services/preferenceService";
 import type {
@@ -12,7 +13,7 @@ import type {
   ToolTraceEvent,
   UserProfile,
 } from "../types";
-import { normalizeAllergen } from "../utils/normalize";
+import { normalizeAllergen, normalizeCity } from "../utils/normalize";
 import { executeTool } from "../mcp/tools";
 import { randomUUID } from "node:crypto";
 
@@ -27,6 +28,7 @@ export interface AgentTurnOutput {
   cart: CartSummary;
   preview: OrderPreview | null;
   order: OrderRecord | null;
+  groupOrder?: GroupOrderView | null;
   highValueWarned: boolean;
   provider: string;
   model: string;
@@ -316,6 +318,7 @@ export async function runFallbackAgentTurn(
   let asksClarifyingQuestion = false;
   let preview: OrderPreview | null = ctx.lastPreview;
   let order: OrderRecord | null = null;
+  let groupOrder: GroupOrderView | null = null;
   let highValueWarned = ctx.highValueWarned;
 
   const baseResult = (reply: string): AgentTurnOutput => ({
@@ -324,6 +327,7 @@ export async function runFallbackAgentTurn(
     cart: getCart(user),
     preview,
     order,
+    groupOrder,
     highValueWarned,
     provider: "fallback",
     model: "deterministic-mcp-v1",
@@ -565,6 +569,76 @@ export async function runFallbackAgentTurn(
     }
     return baseResult(
       `Removed **${removedNames.join(", ")}**. Cart now has ${updatedCart.item_count} item(s) (₹${updatedCart.total}).`
+    );
+  }
+
+  // 2c. Create group order (must run BEFORE normal dish search/cart ordering!)
+  // Carefully avoids hijacking bulk individual orders like "order 10 paneer biryanis for the office".
+  const isGroupOrderRequest =
+    /\b(group\s+(?:order|cart|basket|lunch|dinner|meal)|team\s+(?:order|lunch|dinner)|shared\s+order)\b/i.test(
+      lower
+    ) ||
+    /\b(?:invite|invitation)\s+link\b/i.test(lower) ||
+    /\b(?:colleagues|friends|teammates|team|everyone)\s+(?:can|to)\s+(?:join|add)\b/i.test(
+      lower
+    );
+
+  if (isGroupOrderRequest && !/\b(?:cancel|remove|clear|track)\b/i.test(lower)) {
+    const cityMatch = text.match(
+      /\b(?:in|for|at)\s+(Bengaluru|Bangalore|BLR|Mumbai|Bombay|Delhi|New\s+Delhi|Hyderabad|Hyd|Pune|Chennai|Madras)\b/i
+    );
+    const requestedCity = cityMatch ? normalizeCity(cityMatch[1]!) ?? user.city : user.city;
+
+    let groupTitle = `${user.name}'s Group Order`;
+    const forTitleMatch = text.match(
+      /\bfor\s+(?:my\s+|our\s+|the\s+)?([A-Za-z][A-Za-z0-9\s'-]{2,40}?)(?:\s+in\s+(?:Bengaluru|Bangalore|Mumbai|Bombay|Delhi|New\s+Delhi|Hyderabad|Pune|Chennai)|[.,!?]|$)/i
+    );
+    if (forTitleMatch?.[1]) {
+      const cleanedTitle = forTitleMatch[1].trim().replace(/\s+/g, " ");
+      if (
+        cleanedTitle &&
+        !/^(everyone|friends|colleagues|teammates)$/i.test(cleanedTitle) &&
+        cleanedTitle.toLowerCase() !== requestedCity.toLowerCase()
+      ) {
+        groupTitle = cleanedTitle
+          .split(" ")
+          .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+          .join(" ");
+      }
+    }
+
+    const grpRes = await runTool(
+      user,
+      "create_group_order",
+      { title: groupTitle, city: requestedCity },
+      traces,
+      onTrace
+    );
+    if (grpRes.isError) {
+      return baseResult(
+        `Could not create group order: ${(grpRes.data as { error?: string }).error ?? "Unknown error"}`
+      );
+    }
+
+    groupOrder = grpRes.data as GroupOrderView;
+    const shareLink = groupOrder.share_url || groupOrder.share_path;
+    const blockedText =
+      groupOrder.blocked_allergens.length > 0
+        ? groupOrder.blocked_allergens.join(", ")
+        : "none";
+
+    return baseResult(
+      [
+        `Created your group order **${groupOrder.title}**!`,
+        "",
+        `• **Group Code:** \`${groupOrder.code}\``,
+        `• **City:** ${groupOrder.city}`,
+        `• **Diet Lock:** ${groupOrder.diet_lock ?? "none"} · **Blocked Allergens:** ${blockedText}`,
+        `• **Status:** ${groupOrder.status}`,
+        `• **Invitation Link:** \`${shareLink}\``,
+        "",
+        `Share this link with your colleagues so they can join and add safe dishes without touching your personal cart. When everyone is done, open the group order and click **Import to My Cart** to review and place the combined order.`,
+      ].join("\n")
     );
   }
 
