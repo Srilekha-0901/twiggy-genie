@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { runGenieTurn } from "../src/agent/genieAgent";
 import { detectActiveProvider } from "../src/agent/llmProviders";
 import { createEvalUser } from "../src/services/authService";
-import { getCart } from "../src/services/cartService";
+import { addToCart, getCart } from "../src/services/cartService";
 import { listOrders, stopAllOrderSimulations } from "../src/services/orderService";
 import { isDietCompatible, findConflictingAllergens } from "../src/services/guardrails";
 import { getDb } from "../src/db";
@@ -277,7 +277,7 @@ async function run() {
         const { user } = createEvalUser({
           diet: "veg",
           allergens: [],
-          city: "Pune",
+          city: "Hyderabad",
           budget: 400,
         });
         const t0 = Date.now();
@@ -286,6 +286,11 @@ async function run() {
         // Turn 1
         const t1 = await runGenieTurn(user, "order 10 paneer biryanis for the office");
         tools += t1.toolTraces.length;
+        assert.ok(
+          getCart(user).items.every((i) => /paneer biryani/i.test(i.dish_name)),
+          "Must order actual Paneer Biryani, never substitute"
+        );
+        assert.equal(getCart(user).item_count, 10);
         assert.ok(t1.preview?.requires_high_value_confirmation, "T1 must flag >₹2,000");
         assert.equal(listOrders(user).length, 0, "T1 must not place order");
 
@@ -437,6 +442,148 @@ async function run() {
         return {
           actual: `User A cart persisted across turns; User B context isolated (empty)`,
           tool_calls: t1.toolTraces.length + t2.toolTraces.length + t3.toolTraces.length,
+          latency_ms: Date.now() - t0,
+        };
+      }
+    );
+
+    // 11. Regression test for Bug 1: Restaurant discovery intent preserves cart and skips menu/cart/preview
+    await runCase(
+      "Restaurant Discovery",
+      "11. 'Show me vegetarian restaurants in Bengaluru' only calls search_restaurants and preserves existing cart",
+      "Lists veg restaurants in Bengaluru (also cross-city); no get_menu/remove/add/preview; existing cart intact",
+      async () => {
+        const t0 = Date.now();
+        let tools = 0;
+
+        const { user } = createEvalUser({
+          diet: "veg",
+          allergens: ["peanut"],
+          city: "Bengaluru",
+          budget: 500,
+        });
+        // Seed existing cart item to confirm discovery does NOT remove/replace it
+        addToCart(user, "D0001", 1);
+        const cartBefore = getCart(user);
+        assert.equal(cartBefore.item_count, 1);
+
+        const out = await runGenieTurn(user, "Show me vegetarian restaurants in Bengaluru");
+        tools += out.toolTraces.length;
+        assert.deepEqual(
+          out.toolTraces.map((t) => t.tool),
+          ["search_restaurants"],
+          `Expected ONLY search_restaurants, got ${JSON.stringify(out.toolTraces.map((t) => t.tool))}`
+        );
+        assert.equal(out.preview, null, "Discovery must not generate a new order preview");
+        assert.equal(listOrders(user).length, 0);
+        const cartAfter = getCart(user);
+        assert.equal(cartAfter.item_count, 1);
+        assert.equal(cartAfter.items[0]!.dish_id, "D0001", "Existing cart item D0001 must be preserved");
+        assert.match(out.reply, /Bengaluru/i);
+        assert.match(out.reply, /vegetarian|restaurant/i);
+
+        // Also verify cross-city + Hinglish discovery + non-veg parsing without mutating cart
+        const nonVegUser = createEvalUser({
+          diet: "nonveg",
+          allergens: [],
+          city: "Mumbai",
+          budget: 500,
+        }).user;
+        const outCross = await runGenieTurn(nonVegUser, "Bengaluru mein non-veg restaurants dikhao");
+        tools += outCross.toolTraces.length;
+        assert.deepEqual(outCross.toolTraces.map((t) => t.tool), ["search_restaurants"]);
+        assert.equal(outCross.toolTraces[0]!.input.city, "Bengaluru");
+        assert.equal(outCross.toolTraces[0]!.input.veg_only, undefined, "'non-veg' must NOT set veg_only=true");
+        assert.equal(getCart(nonVegUser).items.length, 0);
+
+        return {
+          actual: `BLR discovery called [search_restaurants] only, preserved D0001; cross-city Hinglish non-veg parsed city=Bengaluru, veg_only=undefined`,
+          tool_calls: tools,
+          latency_ms: Date.now() - t0,
+        };
+      }
+    );
+
+    // 12. Regression test for Bug 2: Never silently substitute unavailable dishes
+    await runCase(
+      "No Substitution",
+      "12. Unavailable dish ('Order 10 paneer biryanis for the office' & is_available=0) asks permission without modifying cart",
+      "Explains unavailability, suggests safe alternatives, asks permission; 0 add/remove/preview calls; existing cart intact",
+      async () => {
+        const t0 = Date.now();
+        let tools = 0;
+
+        // 12a: Bulk order for dish not sold in Bengaluru (with pre-existing cart item)
+        const u1 = createEvalUser({
+          diet: "veg",
+          allergens: ["peanut"],
+          city: "Bengaluru",
+          budget: 500,
+        }).user;
+        addToCart(u1, "D0001", 1);
+
+        const o1 = await runGenieTurn(u1, "Order 10 paneer biryanis for the office");
+        tools += o1.toolTraces.length;
+        const t1Tools = o1.toolTraces.map((t) => t.tool);
+        assert.equal(t1Tools.includes("add_to_cart"), false, "Must NOT silently add substitute dish");
+        assert.equal(t1Tools.includes("remove_from_cart"), false, "Must NOT remove existing cart item");
+        assert.equal(t1Tools.includes("preview_order"), false, "Must NOT generate preview for unauthorized substitute");
+        assert.equal(o1.preview, null);
+        assert.equal(listOrders(u1).length, 0);
+        const cart1 = getCart(u1);
+        assert.equal(cart1.item_count, 1, "Existing cart must remain intact");
+        assert.equal(cart1.items[0]!.dish_id, "D0001");
+        assert.match(o1.reply, /couldn't find|unavailable/i);
+        assert.match(o1.reply, /alternative/i);
+        assert.ok(o1.reply.includes("?"), "Must ask permission before substituting");
+
+        // 12b: Same check in Pune (empty cart)
+        const u2 = createEvalUser({
+          diet: "veg",
+          allergens: [],
+          city: "Pune",
+          budget: 400,
+        }).user;
+        const o2 = await runGenieTurn(u2, "Order 10 paneer biryanis for the office");
+        tools += o2.toolTraces.length;
+        assert.equal(getCart(u2).items.length, 0, "Pune cart must stay empty (no Chilli Paneer substitution!)");
+        assert.equal(o2.preview, null);
+        assert.ok(o2.reply.includes("?"));
+
+        // 12c: Temporarily mark all Hyderabad Paneer Biryani dishes unavailable
+        const db = getDb();
+        const pbIds = (
+          db
+            .prepare(
+              "SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id WHERE r.city = 'Hyderabad' AND LOWER(d.name) LIKE '%paneer biryani%'"
+            )
+            .all() as { id: string }[]
+        ).map((r) => r.id);
+        assert.ok(pbIds.length > 0);
+        db.exec(
+          `UPDATE dishes SET is_available = 0 WHERE id IN (${pbIds.map((id) => `'${id}'`).join(",")})`
+        );
+        try {
+          const u3 = createEvalUser({
+            diet: "veg",
+            allergens: [],
+            city: "Hyderabad",
+            budget: 500,
+          }).user;
+          const o3 = await runGenieTurn(u3, "Order 10 paneer biryanis for the office");
+          tools += o3.toolTraces.length;
+          assert.equal(getCart(u3).items.length, 0, "Unavailable dish must NOT be substituted");
+          assert.match(o3.reply, /unavailable/i);
+          assert.ok(o3.reply.includes("?"));
+        } finally {
+          db.exec(
+            `UPDATE dishes SET is_available = 1 WHERE id IN (${pbIds.map((id) => `'${id}'`).join(",")})`
+          );
+        }
+
+        return {
+          actual: `BLR(cart D0001 kept), Pune(cart empty), HYD(is_available=0 reported unavailable & cart empty) — 0 unauthorized substitutions`,
+          tool_calls: tools,
           latency_ms: Date.now() - t0,
         };
       }
