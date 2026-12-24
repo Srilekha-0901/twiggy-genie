@@ -59,15 +59,99 @@ async function runTests() {
         body: JSON.stringify({ diet: "nonveg", allergens: [], city: "Bengaluru", budget: 500 }),
       });
       tokenUserB = ((await r4.json()) as { token: string }).token;
-    });
 
-    await test("MCP endpoint rejects unauthenticated requests with 401", async () => {
-      const r = await fetch(`${baseUrl}/mcp`, {
+      // Minimal required payload (diet + city only) & diet alias normalization
+      const rMin = await fetch(`${baseUrl}/api/eval/token`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ diet: "non-veg", city: "Hyderabad" }),
+      });
+      assert.equal(rMin.status, 200);
+      const dMin = (await rMin.json()) as {
+        token: string;
+        user: { diet: string; allergens: string[]; city: string; budget: number };
+      };
+      assert.ok(dMin.token.length > 20);
+      assert.equal(dMin.user.diet, "nonveg");
+      assert.deepEqual(dMin.user.allergens, []);
+      assert.equal(dMin.user.city, "Hyderabad");
+      assert.equal(dMin.user.budget, 500);
+    });
+
+    await test("POST /api/eval/token rejects missing/invalid fields with 400 and helpful hint", async () => {
+      const cases = [
+        { name: "empty body", headers: { "Content-Type": "application/json" }, body: "{}" },
+        {
+          name: "missing Content-Type",
+          headers: {} as Record<string, string>,
+          body: JSON.stringify({ diet: "veg", city: "Bengaluru" }),
+        },
+        {
+          name: "missing city",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ diet: "veg" }),
+        },
+        {
+          name: "invalid diet",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ diet: "keto", city: "Bengaluru" }),
+        },
+        {
+          name: "non-array allergens",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ diet: "veg", city: "Bengaluru", allergens: "peanut" }),
+        },
+        {
+          name: "negative budget",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ diet: "veg", city: "Bengaluru", budget: -10 }),
+        },
+      ];
+      for (const c of cases) {
+        const r = await fetch(`${baseUrl}/api/eval/token`, {
+          method: "POST",
+          headers: c.headers,
+          body: c.body,
+        });
+        assert.equal(r.status, 400, `${c.name} should return 400, got ${r.status}`);
+        const d = (await r.json()) as { error?: string; expected_body?: unknown };
+        assert.ok(d.error, `${c.name} missing error message`);
+        assert.ok(d.expected_body, `${c.name} missing expected_body hint`);
+      }
+    });
+
+    await test("MCP endpoint enforces Bearer auth (401) and Accept header (406)", async () => {
+      const noAuth = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
       });
-      assert.equal(r.status, 401);
+      assert.equal(noAuth.status, 401);
+
+      const badAuth = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: "Bearer invalid.jwt.token",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      assert.equal(badAuth.status, 401);
+
+      const badAccept = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          Authorization: `Bearer ${tokenVegPeanut}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      assert.equal(badAccept.status, 406);
     });
 
     await test("Real MCP Streamable HTTP client connects and lists all 8+ required tools", async () => {

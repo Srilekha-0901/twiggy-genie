@@ -34,6 +34,18 @@ router.post("/eval/token", (req: Request, res: Response) => {
   } catch (err) {
     const status = (err as { status?: number }).status ?? 500;
     const message = err instanceof Error ? err.message : "Token generation failed";
+    if (status === 400) {
+      return res.status(400).json({
+        error: message,
+        hint: "Send JSON with header Content-Type: application/json including required fields 'diet' and 'city'.",
+        expected_body: {
+          diet: "veg | jain | eggetarian | nonveg",
+          city: "Bengaluru",
+          allergens: ["peanut"],
+          budget: 500,
+        },
+      });
+    }
     return res.status(status).json({ error: message });
   }
 });

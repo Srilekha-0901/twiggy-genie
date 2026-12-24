@@ -107,7 +107,7 @@ Every safety rule is enforced **in server code** (not just prompts):
 | **M6** Evaluation suite | Complete | 40/40 intents passing on `deterministic-mcp-v1` (live LLM eval pending API key) |
 | **G1–G3** Streaming traces, memory, SSE | Complete | SSE chat + tool trace pills, `"Your usual from ...?"`, live order status push via `/api/orders/:id/stream` |
 | **Bonus** Voice, Hinglish, Group Orders, Context | Complete | Web Speech API, Hinglish parsing, shareable `/group/[code]` with atomic host cart import, IST meal/city suggestions |
-| **Deployment** Live hosting | Pending | `render.yaml` & production CORS/build guards are ready; live Render/Vercel URLs not yet deployed/configured in this repo |
+| **Deployment** Live hosting | Partial | Live Render backend verified (`https://twiggy-genie-t1u3.onrender.com`: `/health`, `/api/eval/token`, `/mcp` initialize, `tools/list`, read-only `tools/call`); live Vercel frontend URL not yet verified |
 
 ---
 
@@ -166,7 +166,7 @@ Remove-Item -ErrorAction SilentlyContinue $env:DB_PATH, "$($env:DB_PATH)-wal", "
 | `confirmation_safety.test.ts` | PASS | 12/12 |
 | `group_orders.test.ts` | PASS | 13/13 |
 | `guardrails_verification.test.ts` | PASS | 14/14 |
-| `integration.test.ts` | PASS | 8/8 |
+| `integration.test.ts` | PASS | 9/9 |
 | `llm_resilience.test.ts` (mocked LLM) | PASS | 9/9 |
 | `mcp_audit.test.ts` | PASS | 11/11 |
 | `order_lifecycle.test.ts` | PASS | 12/12 |
@@ -240,4 +240,47 @@ Click **Quick Start Demo (Aarav · Bengaluru · Veg · No Peanuts)** to jump str
 ## Deployment
 
 - **Backend:** Deploy `backend/` on **Render** (blueprint included in `render.yaml`) or Railway with `NODE_VERSION=22.14.0`, `JWT_SECRET`, and optional `GEMINI_API_KEY` / `GROQ_API_KEY`.
-- **Frontend:** Deploy `frontend/` on **Vercel** with `NEXT_PUBLIC_API_URL=https://<your-backend-url>`.
+- **Frontend:** Deploy `frontend/` on **Vercel** with `NEXT_PUBLIC_API_URL=https://<your-backend-url>` set **at build time**.
+
+### Live Backend Verification Commands (`https://twiggy-genie-t1u3.onrender.com`)
+
+**Bash (`curl` + `jq`):**
+```bash
+BASE="https://twiggy-genie-t1u3.onrender.com"
+
+# 1. Health check
+curl -sS "$BASE/health"
+
+# 2. Mint an eval Bearer token (requires Content-Type: application/json, diet, and city)
+TOKEN=$(curl -sS -X POST "$BASE/api/eval/token" \
+  -H "Content-Type: application/json" \
+  -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}' \
+  | jq -r '.token')
+
+# 3. MCP initialize (requires Authorization: Bearer and Accept: application/json, text/event-stream)
+curl -sS -X POST "$BASE/mcp" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"verify","version":"1.0.0"}}}'
+
+# 4. MCP tools/list
+curl -sS -X POST "$BASE/mcp" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+```
+
+**Windows PowerShell:**
+```powershell
+$base = "https://twiggy-genie-t1u3.onrender.com"
+Invoke-RestMethod "$base/health"
+$tok = (Invoke-RestMethod "$base/api/eval/token" -Method POST -ContentType "application/json" `
+  -Body '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}').token
+$headers = @{ Accept = "application/json, text/event-stream"; Authorization = "Bearer $tok" }
+(Invoke-WebRequest "$base/mcp" -Method POST -ContentType "application/json" -Headers $headers `
+  -Body '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"verify","version":"1.0.0"}}}' -UseBasicParsing).Content
+(Invoke-WebRequest "$base/mcp" -Method POST -ContentType "application/json" -Headers $headers `
+  -Body '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' -UseBasicParsing).Content
+```
