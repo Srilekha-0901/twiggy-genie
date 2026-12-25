@@ -30,6 +30,7 @@ curl -X POST http://localhost:5000/api/eval/token \
     "budget": 500
   }'
 ```
+*(In production, replace `http://localhost:5000` with `https://twiggy-genie-t1u3.onrender.com`.)*
 
 Response:
 ```json
@@ -102,15 +103,16 @@ Every safety rule is enforced **in server code** (not just prompts):
 
 | Area | Status | Notes |
 |---|---|---|
-| **M1** Auth & user profiles | Complete (local) | JWT + `bcrypt`, `/api/eval/token`, rate limiting, hard-fail prod `JWT_SECRET`, auth vs DB error separation |
-| **M2** Commerce API, ETA & simulator | Complete (local) | 120 restaurants, 3,000 dishes, Haversine ETA, optimistic concurrency guards, restart recovery |
-| **M3** Remote Streamable HTTP MCP (`/mcp`) | Complete (local) | Stateless `/mcp`, Bearer JWT auth, async error forwarding, **11 tools** verified |
-| **M4** Multi-turn Genie agent | Partial | Multi-provider LLM tool-calling code ready & mocked tests passing; **no live LLM API key configured** (currently `fallback / deterministic-mcp-v1` — **Gemini is NOT active**) |
-| **M5** Code-enforced guardrails | Complete (local) | Allergen aliases, diet, closed/unavailable, confirmation ID SHA-256, `> ₹2,000` gate, injection sanitizer, explicit chat budget |
-| **M6** Evaluation suite | Partial | **42/42 intents passing** on `deterministic-mcp-v1` checking final payable `cart.total > max_total`; **live LLM eval pending API key** |
-| **G1–G3** Streaming traces, memory, SSE | Complete (local) | SSE chat + tool trace pills, `"Your usual from ...?"`, live order status SSE (`/api/orders/:id/stream`) closing on terminal states |
-| **Database** Turso Cloud + SQLite | Verified (test DB) | Live Turso test DB (`twiggy-genie-test`) verified: schema (9 tables, 6 indexes), atomic 13-chunk seed (`120`/`3,000` in `24,797ms`), remote FK enforcement, cascade, rollback, reconnect persistence |
-| **Deployment** Render & Vercel | Pending push/deploy | Existing Render URL (`https://twiggy-genie-t1u3.onrender.com`) currently runs older commit `7f44c1a` (`node:sqlite`, no Turso, no rate limiting); Vercel frontend not yet deployed/verified |
+| **M1** Auth & user profiles | Complete (live) | JWT + `bcrypt`, `/api/eval/token`, rate limiting (`20/min` auth), hard-fail prod `JWT_SECRET`, auth vs DB error separation |
+| **M2** Commerce API, ETA & simulator | Complete (live) | 120 restaurants, 3,000 dishes, Haversine ETA, optimistic concurrency guards, restart recovery |
+| **M3** Remote Streamable HTTP MCP (`/mcp`) | Complete (live) | Stateless `/mcp`, Bearer JWT auth, async error forwarding, **11 tools** verified live on Render |
+| **M4** Multi-turn Genie agent | Complete (live tool calls + local multi-turn) | **Live-verified:** `gemini / gemini-3.5-flash-lite` SSE tool calling on Render (`search_restaurants`, 4-step `search_restaurants → get_menu → add_to_cart → preview_order` with `thoughtSignature`). **Locally verified:** multi-turn edits, clarifying questions, and preview-before-order (`agent_quality.test.ts` 12/12) |
+| **M5** Code-enforced guardrails | Complete (live) | Allergen aliases, diet, closed/unavailable, confirmation ID SHA-256, `> ₹2,000` gate, injection sanitizer, explicit chat budget |
+| **M6** Evaluation suite | **PARTIAL** | **42/42 intents passing** on deterministic fallback baseline (`cart.total > max_total`); checked-in `eval_results.json` is a **mixed pre-fix run** (`40` fallback / `2` `gemini`); full 42/42 live Gemini eval not yet completed due to free-tier RPM `429` |
+| **G1–G3** Streaming traces, memory, SSE | Mixed (G1 live; G2–G3 local) | **Live-verified:** G1 SSE chat streaming & tool-call traces. **Locally verified (not manually live-verified in browser):** G2 preference memory (`"Your usual from ...?"`) & G3 order-status SSE (`/api/orders/:id/stream`) |
+| **Bonus** Voice, Hinglish, group orders, weather/time | Implemented (local / not manually live-verified) | Web Speech voice I/O, Hinglish parsing, `/group/[code]` shared baskets (`group_orders.test.ts` 19/19), and IST meal/weather suggestions — not manually live-verified in the deployed browser UI |
+| **Database** Turso Cloud + SQLite | Complete (live) | Production Turso **`twiggy-genie-prod`** (`aws-ap-south-1`, Delete Protection ON, `9/9` tables, `6/6` indexes, `120`/`3,000`, `0` orphans, live cutover verified); local SQLite `file:` dev mode preserved |
+| **Deployment** Render | Complete (live) | Backend + MCP: **`https://twiggy-genie-t1u3.onrender.com`** · Frontend: **`https://twiggy-genie-frontend-tcw0.onrender.com`** (exact-origin CORS verified) |
 
 ---
 
@@ -127,7 +129,7 @@ Templates are provided in [backend/.env.example](./backend/.env.example) and [fr
 | `TURSO_DATABASE_URL` | **Prod** | *(blank in dev)* | Remote Turso URL (`libsql://<db>-<org>.turso.io` or `https://...`; do **not** use `wss://`/`ws://`). Blank in dev uses local SQLite `DB_PATH` |
 | `TURSO_AUTH_TOKEN` | **Prod** | *(blank in dev)* | Turso auth token (required in production for remote URLs) |
 | `JWT_SECRET` | **Prod** | dev fallback | Signing secret for Bearer JWT tokens; prod rejects missing, empty, default/weak, or `<32`-char values (`render.yaml` uses `generateValue: true`) |
-| `FRONTEND_ORIGIN` | **Prod** | `*` (dev only) | Allowed CORS origin(s), comma-separated (e.g. `https://your-app.vercel.app`) |
+| `FRONTEND_ORIGIN` | **Prod** | `*` (dev only) | Allowed CORS origin(s), comma-separated (production: `https://twiggy-genie-frontend-tcw0.onrender.com`) |
 | `ORDER_STEP_SECONDS` | No | `12` | Seconds between simulated order lifecycle transitions (finite positive number; `2000ms` floor) |
 | `CONFIRMATION_TTL_MS` | No | `600000` | `confirmation_id` expiration TTL in milliseconds (10 min) |
 | `DB_PATH` | Dev only | `backend/data/twiggy.db` | Local SQLite database path used only when `TURSO_DATABASE_URL` is blank |
@@ -137,7 +139,7 @@ Templates are provided in [backend/.env.example](./backend/.env.example) and [fr
 | `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | Optional | unset / `google/gemini-2.5-flash` | Alternative LLM provider |
 | `OPENAI_API_KEY` / `OPENAI_MODEL` | Optional | unset / `gpt-4o-mini` | Alternative LLM provider |
 
-### Frontend (`frontend/.env.local` / Vercel Dashboard)
+### Frontend (`frontend/.env.local` / Render Dashboard)
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
@@ -203,14 +205,20 @@ Remove-Item -Recurse -Force $tmpDir
 
 ### 42-Intent Evaluation Report (M6)
 
-Full report saved to `backend/evals/eval_results.json`. Evaluated on **all 42 intents** from `data/twiggy_genie_v1/intents.json`, validating `max_total` against **final payable `cart.total`** (subtotal + 5% GST + delivery fee):
+Evaluation runs all **42 intents** from `data/twiggy_genie_v1/intents.json`, validating `max_total` against **final payable `cart.total`** (subtotal + 5% GST + delivery fee):
 
-| Run | Provider / Model | Task Success | Constraint Violations | Avg Tool Calls | Avg Latency | Cost (USD) |
+| Run | Execution Mode / Model | Task Success | Constraint Violations | Avg Tool Calls | Avg Latency | Estimated Cost (USD) |
 |---|---|---|---|---|---|---|
-| Initial run (legacy) | `fallback / deterministic-mcp-v1` | 38/40 (95.0%) | 2 (5.0%) | 2.28 | 19 ms | $0.00000 |
-| **Latest run (42 intents, final payable total)** | **`fallback / deterministic-mcp-v1`** | **42/42 (100.0%)** | **0 (0.0%)** | **2.26** | **161 ms** | **$0.00000** |
+| Initial run (legacy, 40 intents) | Deterministic fallback (`deterministic-mcp-v1`) | 38/40 (95.0%) | 2 (5.0%) | 2.28 | 19 ms | $0.00000 |
+| Pure fallback baseline (42 intents, final payable total) | Deterministic fallback (`deterministic-mcp-v1`) | **42/42 (100.0%)** | **0 (0.0%)** | **2.26** | **161 ms** | **$0.00000** |
+| Checked-in `backend/evals/eval_results.json` *(2026-12-25, pre-`thoughtSignature` fix)* | **Mixed:** `40` fallback / `2` `gemini` (`#4`, `#33`, 0-tool turns) | 42/42 (100.0%)* | 0 (0.0%)* | 2.21 | 2,258 ms | $0.00069 |
+| Live Gemini (`gemini-3.5-flash-lite`) 42-intent suite | **Not yet completed** (free-tier RPM `429` under unpaced bursts) | *N/A* | *N/A* | *N/A* | *N/A* | *N/A* |
 
-> **Honesty note:** No live LLM API key (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`) is configured in the current environment or on Render. All evaluation figures above reflect **`fallback / deterministic-mcp-v1`**, NOT a live LLM. **Gemini is NOT active yet.** Set `GEMINI_API_KEY` and re-run `npm run eval` to record live LLM task success, violation rate, latency, and cost.
+*\*Do not treat `eval_results.json` as a 42/42 live Gemini pass: 40 of 42 intents fell back to `deterministic-mcp-v1` before the `thoughtSignature` fix and due to free-tier `429` rate limits.*
+
+**Live Gemini tool-calling verification (post-`thoughtSignature` fix, `gemini / gemini-3.5-flash-lite`, zero fallback):**
+- **Local paced run:** 3/3 passed (`search_restaurants`, 4-step `search_restaurants → get_menu → add_to_cart → preview_order` with `0` unconfirmed orders, and shellfish-allergy refusal).
+- **Live Render SSE chat:** 2/2 passed (`search_restaurants` discovery and 4-step `search_restaurants → get_menu → add_to_cart → preview_order`, `preview=conf_e073d37782f34312`, zero unconfirmed orders).
 
 ---
 
@@ -240,19 +248,24 @@ npm run dev       # http://localhost:3000
 
 ---
 
-## Deployment Steps (Turso Cloud + Render + Vercel)
+## Live Deployment (Render + Turso Cloud)
+
+- **Live Backend & MCP Server:** `https://twiggy-genie-t1u3.onrender.com` (MCP at `/mcp`, eval tokens at `/api/eval/token`, health at `/health`, active provider at `/api/chat/provider`)
+- **Live Frontend (Genie Web App):** `https://twiggy-genie-frontend-tcw0.onrender.com`
+- **Production Database:** Turso Cloud **`twiggy-genie-prod`** (`aws-ap-south-1`, `libsql://` URL, Delete Protection enabled, `9/9` tables, `6/6` indexes, `120` restaurants, `3,000` dishes; credentials stored strictly in Render Dashboard)
+- **Active Agent Provider:** `gemini / gemini-3.5-flash-lite` (with automatic deterministic fallback if quota limits are hit)
+
+### Deploying Your Own Copy
 
 1. **Turso Cloud:**
-   - Create a dedicated production database (`turso db create twiggy-genie-prod`), get its `libsql://` URL (`turso db show --url twiggy-genie-prod`), and mint a token (`turso db tokens create twiggy-genie-prod`).
+   - Create a dedicated production database (`turso db create twiggy-genie-prod`), retrieve its `libsql://` URL (`turso db show --url twiggy-genie-prod`), mint a token (`turso db tokens create twiggy-genie-prod`), and enable Delete Protection (`turso db config delete-protection enable twiggy-genie-prod`).
    - Do **not** use `wss://` or `ws://` URLs (use `libsql://` or `https://`).
 2. **Render Backend ([render.yaml](./render.yaml)):**
-   - Configure `NODE_ENV=production`, `NODE_VERSION=22.14.0`, `JWT_SECRET` (auto-generated or strong ≥32-char secret), `ORDER_STEP_SECONDS=12`, `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `FRONTEND_ORIGIN` (your exact Vercel `https://` origin), and `GEMINI_API_KEY` (if enabling live Gemini).
-   - Commit and push your changes so Render deploys the new commit (replacing older `7f44c1a`).
-   - Confirm first boot logs seed 120 restaurants and 3,000 dishes into Turso and verify `/health`, `/api/chat/provider`, rate-limit headers (`X-RateLimit-*`), CORS, and `/mcp`.
-3. **Vercel Frontend:**
-   - Import the repo with **Root Directory = `frontend`**.
-   - Set `NEXT_PUBLIC_API_URL=https://<your-render-service>.onrender.com` **before** running the build.
-   - Verify end-to-end login, catalog search, cart, Genie chat (live LLM + traces), order preview/confirm, live SSE tracking, and `/group/[code]`.
+   - Configure `NODE_ENV=production`, `NODE_VERSION=22.14.0`, `JWT_SECRET` (auto-generated or strong ≥32-char secret), `ORDER_STEP_SECONDS=12`, `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `FRONTEND_ORIGIN` (exact deployed frontend `https://` origin), `GEMINI_API_KEY`, and `GEMINI_MODEL=gemini-3.5-flash-lite`.
+   - Schema initialization and idempotent chunked seeding (`120` restaurants, `3,000` dishes) run automatically if empty (or pre-seed explicitly with `npm run seed`).
+3. **Frontend (Render Static/Web or Vercel):**
+   - Set `NEXT_PUBLIC_API_URL=https://<your-backend-host>` **before** building (`frontend/` fails fast in production builds if unset).
+   - Ensure the backend's `FRONTEND_ORIGIN` matches the deployed frontend origin exactly.
 
 ### Live Backend Verification Commands (`https://twiggy-genie-t1u3.onrender.com`)
 

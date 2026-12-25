@@ -150,7 +150,8 @@ In Twiggy Genie, `preview_order` writes a row to `order_confirmations`:
 - Initial 40-intent run (`38/40`, 95.0%) caught two parser bugs:
   - Quantity regex matching `15` inside `150` (`"a dessert under 150"`). Fixed by stripping price/ETA/budget clauses first.
   - Restaurant regex matching `"at arrives in 30"` inside `"that arrives in 30"`. Fixed with `\b(?:from|at)\b` and capitalized restaurant matching.
-- Updated [run_evals.ts](file:///c:/Users/DELL/OneDrive/Documents/twiggy-genie/backend/evals/run_evals.ts) now checks **final payable `cart.total > max_total`** (including 5% GST and delivery fee). Latest **42-intent** run on `fallback / deterministic-mcp-v1`: **42/42 (100.0%), 0 constraint violations, 2.26 avg tool calls, 161 ms avg latency, $0.00000 cost**.
+- Updated [run_evals.ts](file:///c:/Users/DELL/OneDrive/Documents/twiggy-genie/backend/evals/run_evals.ts) now checks **final payable `cart.total > max_total`** (including 5% GST and delivery fee). Pure deterministic fallback baseline: **42/42 (100.0%), 0 constraint violations, 2.26 avg tool calls, 161 ms avg latency, $0.00000 cost**.
+- The checked-in `backend/evals/eval_results.json` (`2026-12-25T13:13:16.655Z`) is a **mixed pre-`thoughtSignature`-fix run** (`40` fallback / `2` `gemini`, 42/42 overall, 0 violations, `2.21` avg tool calls, `2,258 ms` avg latency, `$0.00069` estimated cost). A full 42/42 live Gemini eval has not yet completed due to free-tier RPM `429` limits; live post-fix Gemini 3.5 multi-step tool calling (`thoughtSignature`) is verified separately (3/3 local paced + 2/2 live Render SSE chat).
 
 ---
 
@@ -158,9 +159,9 @@ In Twiggy Genie, `preview_order` writes a row to `order_confirmations`:
 
 | Area | Trade-off / Current State | Next Step |
 |---|---|---|
-| **Live LLM Provider** | No API key configured locally or on Render (`fallback / deterministic-mcp-v1` active) | Set `GEMINI_API_KEY` (or Groq/OpenRouter/OpenAI key) and re-run `npm run eval` for real LLM metrics |
-| **Turso Transport** | Hrana v2 JSON HTTP wrapper covers `libsql://` / `https://`, not `WsClient` (`wss://`/`ws://`) | Use `libsql://` or `https://` in production; live `twiggy-genie-test` verified (`24,797ms` 13-chunk seed, FKs, rollback, persistence) |
-| **Live Deployments** | Render (`https://twiggy-genie-t1u3.onrender.com`) still serves older commit `7f44c1a` (`node:sqlite`); Vercel URL not verified | Commit & push updates, configure Render env vars + Turso + LLM key, deploy Vercel with `NEXT_PUBLIC_API_URL` |
+| **Live LLM Provider** | Live **`gemini / gemini-3.5-flash-lite`** active on Render (with `thoughtSignature` preservation); falls back to `deterministic-mcp-v1` if quota is hit | Free-tier RPM `429` prevents unpaced 42-intent live eval bursts |
+| **Turso Transport** | Hrana v2 JSON HTTP wrapper covers `libsql://` / `https://`, not `WsClient` (`wss://`/`ws://`) | Production **`twiggy-genie-prod`** (`aws-ap-south-1`, Delete Protection ON) live and verified (`9/9` tables, `6/6` indexes, `120`/`3,000`, `0` orphans) |
+| **Live Deployments** | Backend + MCP: `https://twiggy-genie-t1u3.onrender.com` · Frontend: `https://twiggy-genie-frontend-tcw0.onrender.com` | Exact-origin CORS, rate limiting, live Gemini tool calling, and all 11 MCP tools verified live |
 | **Rate Limiting & SSE Events** | In-memory limiter buckets and `EventEmitter` order timers are per-process | Add Redis-backed rate limits / pub-sub if horizontally scaling beyond 1 Render instance |
 | **MCP Transport** | Stateless Streamable HTTP (`sessionIdGenerator: undefined`) | Eliminates sticky-session loss; returns HTTP `405` for `GET`/`DELETE` SSE session streams |
 | **Profile Budget vs Prompt Budget** | `user.budget` warns (`exceeds_budget: true`) in REST/cart; explicit chat budgets hard-filter to final payable `cart.total` | Keeps browsing flexible while enforcing explicit budget requests strictly |
