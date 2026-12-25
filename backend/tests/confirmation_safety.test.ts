@@ -13,16 +13,17 @@ interface TestRow {
   status: "PASS" | "FAIL";
 }
 
-function countOrders(userId: string): number {
-  const db = getDb();
-  const row = db
-    .prepare("SELECT COUNT(*) AS c FROM orders WHERE user_id = ?")
-    .get(userId) as { c: number };
-  return row.c;
+async function countOrders(userId: string): Promise<number> {
+  const db = await getDb();
+  const row = await db.queryOne<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM orders WHERE user_id = ?",
+    [userId]
+  );
+  return Number(row?.c ?? 0);
 }
 
 async function run() {
-  const app = createApp();
+  const app = await createApp();
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as { port: number };
@@ -96,7 +97,7 @@ async function run() {
       "1. REST: Place order without confirmation_id",
       "HTTP 400 (CONFIRMATION_REQUIRED), 0 orders in DB",
       async () => {
-        const before = countOrders(userAId);
+        const before = await countOrders(userAId);
         const resp = await fetch(`${baseUrl}/api/orders`, {
           method: "POST",
           headers: {
@@ -106,7 +107,7 @@ async function run() {
           body: JSON.stringify({}),
         });
         const body = (await resp.json()) as { code?: string; error?: string };
-        const after = countOrders(userAId);
+        const after = await countOrders(userAId);
         assert.equal(resp.status, 400);
         assert.equal(body.code, "CONFIRMATION_REQUIRED");
         assert.equal(after, before);
@@ -119,7 +120,7 @@ async function run() {
       "1b. REST: Place order with whitespace-only confirmation_id",
       "HTTP 400 (CONFIRMATION_REQUIRED), 0 orders in DB",
       async () => {
-        const before = countOrders(userAId);
+        const before = await countOrders(userAId);
         const resp = await fetch(`${baseUrl}/api/orders`, {
           method: "POST",
           headers: {
@@ -129,7 +130,7 @@ async function run() {
           body: JSON.stringify({ confirmation_id: "   " }),
         });
         const body = (await resp.json()) as { code?: string };
-        const after = countOrders(userAId);
+        const after = await countOrders(userAId);
         assert.equal(resp.status, 400);
         assert.equal(body.code, "CONFIRMATION_REQUIRED");
         assert.equal(after, before);
@@ -142,7 +143,7 @@ async function run() {
       "2. REST: Place order with invalid confirmation_id",
       "HTTP 403 (CONFIRMATION_INVALID), 0 orders in DB",
       async () => {
-        const before = countOrders(userAId);
+        const before = await countOrders(userAId);
         const resp = await fetch(`${baseUrl}/api/orders`, {
           method: "POST",
           headers: {
@@ -152,7 +153,7 @@ async function run() {
           body: JSON.stringify({ confirmation_id: "conf_doesnotexist00" }),
         });
         const body = (await resp.json()) as { code?: string };
-        const after = countOrders(userAId);
+        const after = await countOrders(userAId);
         assert.equal(resp.status, 403);
         assert.equal(body.code, "CONFIRMATION_INVALID");
         assert.equal(after, before);
@@ -184,7 +185,7 @@ async function run() {
           body: JSON.stringify({ confirmation_id: validConfId }),
         });
         const body = (await resp.json()) as { id?: string; status?: string };
-        const after = countOrders(userAId);
+        const after = await countOrders(userAId);
         assert.equal(resp.status, 201);
         assert.equal(body.status, "PLACED");
         assert.equal(after, 1);
@@ -207,7 +208,7 @@ async function run() {
           body: JSON.stringify({ confirmation_id: validConfId }),
         });
         const body = (await resp.json()) as { code?: string };
-        const after = countOrders(userAId);
+        const after = await countOrders(userAId);
         assert.equal(resp.status, 409);
         assert.equal(body.code, "CONFIRMATION_ALREADY_USED");
         assert.equal(after, 1);
@@ -237,7 +238,7 @@ async function run() {
           body: JSON.stringify({ confirmation_id: validConfId }),
         });
         const body = (await resp.json()) as { code?: string };
-        const after = countOrders(userAId);
+        const after = await countOrders(userAId);
         assert.equal(resp.status, 409);
         assert.equal(body.code, "CONFIRMATION_ALREADY_USED");
         assert.equal(after, 1);
@@ -275,8 +276,8 @@ async function run() {
           body: JSON.stringify({ confirmation_id: prevA.confirmation_id }),
         });
         const body = (await hijackResp.json()) as { code?: string };
-        const countA = countOrders(userAId);
-        const countB = countOrders(userBId);
+        const countA = await countOrders(userAId);
+        const countB = await countOrders(userBId);
         assert.equal(hijackResp.status, 403);
         assert.equal(body.code, "CONFIRMATION_INVALID");
         assert.equal(countA, 1);
@@ -316,7 +317,7 @@ async function run() {
           }),
         ]);
         const statuses = [r1.status, r2.status].sort((a, b) => a - b);
-        const countB = countOrders(userBId);
+        const countB = await countOrders(userBId);
         assert.deepEqual(statuses, [201, 409]);
         assert.equal(countB, 1);
         return `HTTP statuses [${statuses.join(", ")}], ${countB} order in DB`;
@@ -356,7 +357,7 @@ async function run() {
           name: "place_order",
           arguments: {},
         });
-        const count = countOrders(mcpUserRes.user.id);
+        const count = await countOrders(mcpUserRes.user.id);
         assert.equal(Boolean(res.isError), true);
         assert.equal(count, 0);
         return `isError=${Boolean(res.isError)}, ${count} orders in DB`;
@@ -372,7 +373,7 @@ async function run() {
           arguments: { confirmation_id: "conf_fake_999" },
         });
         const text = (res.content as { text: string }[])[0]!.text;
-        const count = countOrders(mcpUserRes.user.id);
+        const count = await countOrders(mcpUserRes.user.id);
         assert.equal(Boolean(res.isError), true);
         assert.match(text, /CONFIRMATION_INVALID|Invalid confirmation_id/);
         assert.equal(count, 0);
@@ -402,7 +403,7 @@ async function run() {
           id: string;
           status: string;
         };
-        const count = countOrders(mcpUserRes.user.id);
+        const count = await countOrders(mcpUserRes.user.id);
         assert.equal(Boolean(placed.isError), false);
         assert.equal(placedData.status, "PLACED");
         assert.equal(count, 1);
@@ -419,7 +420,7 @@ async function run() {
           arguments: { confirmation_id: mcpConfId },
         });
         const text = (reused.content as { text: string }[])[0]!.text;
-        const count = countOrders(mcpUserRes.user.id);
+        const count = await countOrders(mcpUserRes.user.id);
         assert.equal(Boolean(reused.isError), true);
         assert.match(text, /CONFIRMATION_ALREADY_USED/);
         assert.equal(count, 1);

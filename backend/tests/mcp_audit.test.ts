@@ -15,13 +15,13 @@ interface TestResult {
   status: "PASS" | "FAIL";
 }
 
-function countOrders(userId: string): number {
-  const db = getDb();
-  return (
-    db.prepare("SELECT COUNT(*) AS c FROM orders WHERE user_id = ?").get(userId) as {
-      c: number;
-    }
-  ).c;
+async function countOrders(userId: string): Promise<number> {
+  const db = await getDb();
+  const row = await db.queryOne<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM orders WHERE user_id = ?",
+    [userId]
+  );
+  return Number(row?.c ?? 0);
 }
 
 function parseToolJson(result: unknown): Record<string, unknown> {
@@ -30,7 +30,7 @@ function parseToolJson(result: unknown): Record<string, unknown> {
 }
 
 async function run() {
-  const app = createApp();
+  const app = await createApp();
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as { port: number };
@@ -367,7 +367,7 @@ async function run() {
           arguments: { confirmation_id: freshConfA },
         });
         assert.equal(Boolean(placeB.isError), true);
-        assert.equal(countOrders(userB.user.id), 0);
+        assert.equal(await countOrders(userB.user.id), 0);
 
         // Cleanup Client A cart
         await connA.client.callTool({
@@ -421,7 +421,7 @@ async function run() {
           name: "add_to_cart",
           arguments: { dish_id: "D0001", quantity: 1 },
         });
-        const ordersBefore = countOrders(userA.user.id);
+        const ordersBefore = await countOrders(userA.user.id);
         const missing = await connA.client.callTool({
           name: "place_order",
           arguments: {},
@@ -437,7 +437,7 @@ async function run() {
         assert.equal(Boolean(missing.isError), true);
         assert.equal(Boolean(invalid.isError), true);
         assert.equal(Boolean(reused.isError), true);
-        assert.equal(countOrders(userA.user.id), ordersBefore);
+        assert.equal(await countOrders(userA.user.id), ordersBefore);
         await connA.client.callTool({
           name: "remove_from_cart",
           arguments: { dish_id: "D0001" },

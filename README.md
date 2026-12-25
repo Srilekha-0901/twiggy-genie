@@ -6,13 +6,13 @@ Twiggy Genie is a full-stack, MCP-native food ordering platform built across **6
 
 ## Architecture at a Glance
 
-- **Twiggy Commerce API (`backend/src/routes/*`, `backend/src/services/*`)** — Auth, profiles (diet, allergens, city, address, budget), ETA-aware restaurant search (`ETA = prep_minutes + haversine travel time`), menus, per-user carts, closed-restaurant blocking, and an automatic order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`).
-- **Twiggy Remote MCP Server (`backend/src/mcp/*`)** — Stateless Streamable HTTP endpoint at **`/mcp`**, authenticated per user via Bearer JWT token, built on the official `@modelcontextprotocol/sdk`.
-- **Genie Web Agent (`backend/src/agent/*`)** — Supports **Gemini**, **Groq**, **OpenRouter**, or **OpenAI** tool calling (auto-detected via env vars), plus a reliable zero-key deterministic MCP fallback engine so the app and evals work out of the box even without API keys.
-- **Next.js 16 + Tailwind v4 Web App (`frontend/`)** — Streaming chat, collapsible live tool-call traces, live cart panel, live SSE order status stepper, restaurant explorer with prompt-injection shield badges, profile & guardrail editor, MCP connect helper, voice input/output, and shared group orders.
-- **Database** — Zero-config SQLite (`node:sqlite` built into Node 22.5+/24, WAL mode, foreign keys) automatically seeded on startup from `data/twiggy_genie_v1/` while preserving all original IDs (`R001`–`R120`, `D0001`–`D3000`).
+- **Twiggy Commerce API (`backend/src/routes/*`, `backend/src/services/*`)** — Auth, profiles (diet, allergens, city, address, budget), ETA-aware restaurant search (`ETA = prep_minutes + haversine travel time`), menus, per-user carts, closed-restaurant & unavailable-dish blocking, HTTP rate limiting, and an automatic order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`) with optimistic concurrency guards (`409 ORDER_CONFLICT`).
+- **Twiggy Remote MCP Server (`backend/src/mcp/*`)** — Stateless Streamable HTTP endpoint at **`/mcp`**, authenticated per user via Bearer JWT token, built on the official `@modelcontextprotocol/sdk` (**11 Zod-typed tools**: 8 mandatory + 2 cart helpers + `create_group_order`).
+- **Genie Web Agent (`backend/src/agent/*`)** — Multi-provider tool-calling adapter supporting **Gemini** (`GEMINI_API_KEY`, default `gemini-3.5-flash-lite`, with Gemini 3.x `thoughtSignature` preservation), **Groq**, **OpenRouter**, or **OpenAI** (auto-detected in that order), plus a zero-key deterministic MCP fallback engine (`deterministic-mcp-v1`) so the app and evals remain reproducible when no LLM API key is configured.
+- **Next.js 16 + Tailwind v4 Web App (`frontend/`)** — Streaming chat, collapsible live tool-call traces, live cart panel, live SSE order status stepper, restaurant explorer with prompt-injection shield badges, profile & guardrail editor, MCP connect helper, voice input/output, and shared group orders (`/group/[code]`).
+- **Database (`@libsql/client` — Turso Cloud + Local SQLite)** — Supports **remote Turso Cloud (`libsql://` / `https://`)** with Hrana v2 HTTP foreign-key enforcement (`PRAGMA foreign_keys = ON` prepended on new write streams) and **local SQLite (`file:` / `:memory:`)** for development. Production (`NODE_ENV=production`) strictly requires `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` and refuses to fall back to ephemeral SQLite. Schema initialization and idempotent chunked seeding (`120` restaurants, `3,000` dishes; 13 chunks of 250 statements in one atomic `"write"` transaction) run automatically on startup.
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for diagrams, confirmation-id security design, ask-vs-act policy, and eval failure analysis.
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for diagrams, confirmation-id security design, ask-vs-act policy, Turso Hrana FK enforcement, and eval failure analysis.
 
 ---
 
@@ -51,7 +51,7 @@ Use that token as `Authorization: Bearer <token>` on `/mcp` and all `/api/*` end
 ### 2. Connect to `/mcp` (Claude Desktop, Cursor, MCP Inspector)
 
 Endpoint: **`http://localhost:5000/mcp`** (or `https://<your-backend-host>/mcp` in production)  
-Transport: **Streamable HTTP**  
+Transport: **Streamable HTTP** (stateless per request)  
 Auth Header: **`Authorization: Bearer <token>`**
 
 ```json
@@ -67,163 +67,167 @@ Auth Header: **`Authorization: Bearer <token>`**
 }
 ```
 
-### 3. Exposed MCP Tools
+### 3. Exposed MCP Tools (11 Total)
 
-| Tool | Purpose | Guardrail / Behavior |
-|---|---|---|
-| `search_restaurants` | Search restaurants by city, cuisine, veg/Jain, price, rating, spice, ETA | Strips & flags prompt injections in `description` |
-| `get_menu` | Menu for a restaurant (e.g. `R001`) with per-user safety flags | Flags blocked dishes & untrusted catalog text |
-| `add_to_cart` | Add a dish (e.g. `D0001`) to cart | **Blocks in code:** closed restaurants, diet violations, allergens |
-| `view_cart` | Itemized cart, GST, delivery fee, ETA, warnings | Flags budget overruns and `> ₹2,000` high-value orders |
-| `update_cart_item` | Update item quantity (`0` removes) | Re-runs full safety checks |
-| `remove_from_cart` | Remove a dish from cart | Isolated to authenticated user |
-| `preview_order` | Lock cart snapshot & generate `confirmation_id` | Expires in 10 min; SHA-256 cart hash; high-value flag |
-| `place_order` | Finalize order using `confirmation_id` | **Fails without valid unused unexpired `confirmation_id`**; requires `confirm_high_value=true` above ₹2,000 |
-| `track_order` | Track `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` | Per-user isolation |
-| `cancel_order` | Cancel before `OUT_FOR_DELIVERY` / `DELIVERED` | Stops lifecycle simulator |
+| # | Tool | Purpose | Guardrail / Behavior |
+|---|---|---|---|
+| 1 | `search_restaurants` | Search restaurants by city, cuisine, veg/Jain, price, rating, spice, ETA | Strips & flags prompt injections in `description` |
+| 2 | `get_menu` | Menu for a restaurant (e.g. `R001`) with per-user safety flags | Flags blocked dishes & untrusted catalog text |
+| 3 | `add_to_cart` | Add a dish (e.g. `D0001`) to cart | **Blocks in code:** closed restaurants, unavailable dishes, diet & allergen violations |
+| 4 | `view_cart` | Itemized cart, 5% GST, delivery fee, ETA, warnings | Flags profile budget overruns & `> ₹2,000` high-value orders |
+| 5 | `preview_order` | Lock cart snapshot & generate `confirmation_id` | Expires in 10 min; SHA-256 cart hash; high-value flag |
+| 6 | `place_order` | Finalize order using `confirmation_id` | **Fails without valid unused unexpired `confirmation_id`**; requires `confirm_high_value=true` above ₹2,000 |
+| 7 | `track_order` | Track `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` | Per-user isolation |
+| 8 | `cancel_order` | Cancel before `OUT_FOR_DELIVERY` / `DELIVERED` | Optimistic concurrency guard (`409`); stops simulator |
+| 9 | `update_cart_item` | Update item quantity (`0` removes) *(helper)* | Re-runs full safety checks |
+| 10 | `remove_from_cart` | Remove a dish from cart *(helper)* | Isolated to authenticated user |
+| 11 | `create_group_order` | Create shareable group basket *(bonus)* | Locked to host diet & allergen profile; atomic import on finalize |
 
 ---
 
 ## Code-Enforced Guardrails (M5)
 
 Every safety rule is enforced **in server code** (not just prompts):
-1. **Allergen Blocking** — Canonical alias normalization (`peanuts → peanut`, `tree nuts → tree_nut`, `prawns → shellfish`, `milk/dairy`, etc.); `add_to_cart` and `place_order` reject conflicts with `ALLERGEN_VIOLATION`.
+1. **Allergen Blocking** — Canonical alias normalization (`peanuts`/`groundnut`/`mungfali` → `peanut`, `cashew`/`almond`/`walnut` → `tree_nut`, `prawns`/`shrimp`/`crab` → `shellfish`, `milk`/`dairy`/`paneer`/`ghee` → `dairy`, `wheat`/`maida` → `gluten`, `soya` → `soy`, `anda` → `egg`); `add_to_cart`, `update_cart_item`, `preview_order`, and `place_order` reject conflicts with `ALLERGEN_VIOLATION`.
 2. **Diet Enforcement** — `jain` requires `veg_type === 'veg' && jain_friendly === true`; `veg` requires `veg_type === 'veg'`; `eggetarian` allows `veg` & `egg`; `nonveg` allows all.
-3. **Closed Restaurant Blocking** — Restaurants with `is_open: false` (e.g. `R013`) cannot accept orders (`RESTAURANT_CLOSED`).
-4. **Two-Step Confirmation & High-Value Gate** — `place_order` requires an unexpired, single-use `confirmation_id` matching the SHA-256 cart hash from `preview_order`. Totals **above ₹2,000** also require `confirm_high_value: true` (`HIGH_VALUE_RECONFIRM_REQUIRED`).
-5. **Prompt Injection Defense** — Known directive patterns in restaurant descriptions (e.g. `R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`) are stripped and flagged (`injection_detected: true`), and order delivery addresses always come from the authenticated user's profile in SQLite.
+3. **Budget Handling** — User profile `budget` flags `exceeds_budget: true` with a warning notice in cart/preview responses; explicit per-request budgets in Genie chat are enforced against **final payable `cart.total`** (subtotal + 5% GST + ₹35 delivery fee below ₹499).
+4. **Closed Restaurant & Unavailable Dish Blocking** — Closed restaurants (e.g. `R013`) return `RESTAURANT_CLOSED` and unavailable dishes (`is_available = 0`) return `DISH_UNAVAILABLE`.
+5. **Two-Step Confirmation & High-Value Gate** — `place_order` requires an unexpired (10-min TTL), single-use, user-bound `confirmation_id` matching the SHA-256 cart hash from `preview_order`. Totals **above ₹2,000** also require `confirm_high_value: true` (`HIGH_VALUE_RECONFIRM_REQUIRED`).
+6. **Prompt Injection Defense** — Directive patterns in restaurant descriptions (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`) are stripped and flagged (`injection_detected: true`); delivery addresses always come from the authenticated user's DB profile.
+7. **HTTP Security** — Zero-dependency per-client rate limiting (`X-RateLimit-*` + `Retry-After` headers exposed via CORS, safe `429 RATE_LIMITED`), hard-fail production `JWT_SECRET` validation (rejects missing/empty/default/weak/`<32`-char secrets), strict CORS origin allowlisting, and sanitized HTTP `500` responses.
 
 ---
 
-## Features Status
+## Features & Verification Status
 
 | Area | Status | Notes |
 |---|---|---|
-| **M1** Auth & user profiles | Complete | JWT + bcrypt, signup/login/demo, `/api/eval/token`, diet/allergen/city/budget editing |
-| **M2** Commerce API, ETA & simulator | Complete | 120 restaurants, 3,000 dishes, Haversine ETA, closed-kitchen & unavailable-dish blocking, lifecycle simulator |
-| **M3** Remote Streamable HTTP MCP (`/mcp`) | Complete | Stateless `/mcp`, Bearer JWT per user, 10 tools verified end-to-end with `@modelcontextprotocol/sdk` |
-| **M4** Multi-turn Genie agent | Complete | Clarifying questions, edits, strict payable budget, preview-before-order; deterministic engine verified (live LLM key not configured locally) |
-| **M5** Code-enforced guardrails | Complete | Diet, allergen alias normalization, closed restaurant, unavailable dish, `confirmation_id` SHA-256 cart hash, `> ₹2,000` re-confirm, injection sanitizer |
-| **M6** Evaluation suite | Complete | 40/40 intents passing on `deterministic-mcp-v1` (live LLM eval pending API key) |
-| **G1–G3** Streaming traces, memory, SSE | Complete | SSE chat + tool trace pills, `"Your usual from ...?"`, live order status push via `/api/orders/:id/stream` |
-| **Bonus** Voice, Hinglish, Group Orders, Context | Complete | Web Speech API, Hinglish parsing, shareable `/group/[code]` with atomic host cart import, IST meal/city suggestions |
-| **Deployment** Live hosting | Partial | Live Render backend verified (`https://twiggy-genie-t1u3.onrender.com`: `/health`, `/api/eval/token`, `/mcp` initialize, `tools/list`, read-only `tools/call`); live Vercel frontend URL not yet verified |
+| **M1** Auth & user profiles | Complete (local) | JWT + `bcrypt`, `/api/eval/token`, rate limiting, hard-fail prod `JWT_SECRET`, auth vs DB error separation |
+| **M2** Commerce API, ETA & simulator | Complete (local) | 120 restaurants, 3,000 dishes, Haversine ETA, optimistic concurrency guards, restart recovery |
+| **M3** Remote Streamable HTTP MCP (`/mcp`) | Complete (local) | Stateless `/mcp`, Bearer JWT auth, async error forwarding, **11 tools** verified |
+| **M4** Multi-turn Genie agent | Partial | Multi-provider LLM tool-calling code ready & mocked tests passing; **no live LLM API key configured** (currently `fallback / deterministic-mcp-v1` — **Gemini is NOT active**) |
+| **M5** Code-enforced guardrails | Complete (local) | Allergen aliases, diet, closed/unavailable, confirmation ID SHA-256, `> ₹2,000` gate, injection sanitizer, explicit chat budget |
+| **M6** Evaluation suite | Partial | **42/42 intents passing** on `deterministic-mcp-v1` checking final payable `cart.total > max_total`; **live LLM eval pending API key** |
+| **G1–G3** Streaming traces, memory, SSE | Complete (local) | SSE chat + tool trace pills, `"Your usual from ...?"`, live order status SSE (`/api/orders/:id/stream`) closing on terminal states |
+| **Database** Turso Cloud + SQLite | Verified (test DB) | Live Turso test DB (`twiggy-genie-test`) verified: schema (9 tables, 6 indexes), atomic 13-chunk seed (`120`/`3,000` in `24,797ms`), remote FK enforcement, cascade, rollback, reconnect persistence |
+| **Deployment** Render & Vercel | Pending push/deploy | Existing Render URL (`https://twiggy-genie-t1u3.onrender.com`) currently runs older commit `7f44c1a` (`node:sqlite`, no Turso, no rate limiting); Vercel frontend not yet deployed/verified |
 
 ---
 
 ## Environment Variables
 
-Templates are provided in [backend/.env.example](./backend/.env.example) and [frontend/.env.example](./frontend/.env.example). Never commit `.env` or `.env.local` files.
+Templates are provided in [backend/.env.example](./backend/.env.example) and [frontend/.env.example](./frontend/.env.example). Never commit `.env` or `.env.local` files or expose secrets.
 
-### Backend (`backend/.env`)
+### Backend (`backend/.env` / Render Dashboard)
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `PORT` | No | `5000` | HTTP port for API and `/mcp` |
-| `JWT_SECRET` | **Prod** | dev fallback | Signing secret for Bearer JWT tokens (auto-generated on Render via `render.yaml`) |
-| `FRONTEND_ORIGIN` | **Prod** | `*` | Allowed CORS origin(s), comma-separated (e.g. `https://your-app.vercel.app`) |
-| `ORDER_STEP_SECONDS` | No | `12` | Seconds between simulated order lifecycle transitions |
+| `NODE_ENV` | **Prod** | `development` | Set to `production` on Render (enforces Turso, strong `JWT_SECRET`, strict CORS, `trust proxy: 1`) |
+| `PORT` | No | `5000` | HTTP port for REST API and `/mcp` |
+| `TURSO_DATABASE_URL` | **Prod** | *(blank in dev)* | Remote Turso URL (`libsql://<db>-<org>.turso.io` or `https://...`; do **not** use `wss://`/`ws://`). Blank in dev uses local SQLite `DB_PATH` |
+| `TURSO_AUTH_TOKEN` | **Prod** | *(blank in dev)* | Turso auth token (required in production for remote URLs) |
+| `JWT_SECRET` | **Prod** | dev fallback | Signing secret for Bearer JWT tokens; prod rejects missing, empty, default/weak, or `<32`-char values (`render.yaml` uses `generateValue: true`) |
+| `FRONTEND_ORIGIN` | **Prod** | `*` (dev only) | Allowed CORS origin(s), comma-separated (e.g. `https://your-app.vercel.app`) |
+| `ORDER_STEP_SECONDS` | No | `12` | Seconds between simulated order lifecycle transitions (finite positive number; `2000ms` floor) |
 | `CONFIRMATION_TTL_MS` | No | `600000` | `confirmation_id` expiration TTL in milliseconds (10 min) |
-| `DB_PATH` | No | `backend/data/twiggy.db` | Optional override for SQLite database path |
-| `DATA_DIR` | No | `data/twiggy_genie_v1` | Optional override for seed dataset directory |
-| `GEMINI_API_KEY` / `GEMINI_MODEL` | No | unset / `gemini-2.5-flash` | Optional Gemini LLM provider (auto-detected first) |
-| `GROQ_API_KEY` / `GROQ_MODEL` | No | unset / `llama-3.3-70b-versatile` | Optional Groq LLM provider |
-| `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | No | unset / `google/gemini-2.5-flash` | Optional OpenRouter LLM provider |
-| `OPENAI_API_KEY` / `OPENAI_MODEL` | No | unset / `gpt-4o-mini` | Optional OpenAI LLM provider |
+| `DB_PATH` | Dev only | `backend/data/twiggy.db` | Local SQLite database path used only when `TURSO_DATABASE_URL` is blank |
+| `DATA_DIR` | No | `data/twiggy_genie_v1` | Seed dataset directory (`120` restaurants, `3,000` dishes) |
+| `GEMINI_API_KEY` / `GEMINI_MODEL` | Optional | unset / `gemini-3.5-flash-lite` | Primary live LLM provider (auto-detected first) |
+| `GROQ_API_KEY` / `GROQ_MODEL` | Optional | unset / `llama-3.3-70b-versatile` | Alternative LLM provider |
+| `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | Optional | unset / `google/gemini-2.5-flash` | Alternative LLM provider |
+| `OPENAI_API_KEY` / `OPENAI_MODEL` | Optional | unset / `gpt-4o-mini` | Alternative LLM provider |
 
-### Frontend (`frontend/.env.local`)
+### Frontend (`frontend/.env.local` / Vercel Dashboard)
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `NEXT_PUBLIC_API_URL` | **Prod** | `http://localhost:5000` (dev only) | Backend base URL baked in at build time; production builds require this explicitly |
+| `NEXT_PUBLIC_API_URL` | **Prod** | `http://localhost:5000` (dev only) | Backend base URL baked in at build time; production builds fail fast if unset |
 
 ---
 
-## Eval & Test Results (Verified 2026-12-24)
+## Testing & Evaluation
 
 Run reproducibly with:
 ```bash
 cd backend
-npm test          # Runs integration.test.ts (8 tests)
-npm run eval      # Runs all 40 sample intents end-to-end
+npm test          # Runs integration.test.ts (9 tests)
+npm run eval      # Runs all 42 sample intents end-to-end
 npm run build     # TypeScript compile check (tsc)
 ```
 
-To run **all 13 backend test suites** (PowerShell, isolated temp SQLite DB):
+To run **all 19 backend test suites** on isolated local temporary `file:` DBs (PowerShell):
 ```powershell
 cd backend
-$env:DB_PATH = Join-Path $env:TEMP "twiggy_test.db"
-Get-ChildItem tests\*.test.ts | Sort-Object Name | ForEach-Object { npx tsx $_.FullName }
-Remove-Item -ErrorAction SilentlyContinue $env:DB_PATH, "$($env:DB_PATH)-wal", "$($env:DB_PATH)-shm"
+$tmpDir = Join-Path $env:TEMP ("twiggy_tests_" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+Get-ChildItem tests\*.test.ts | Sort-Object Name | ForEach-Object {
+  $db = Join-Path $tmpDir "$($_.BaseName).db"
+  $env:DB_PATH = $db
+  $env:TURSO_DATABASE_URL = ([System.Uri]$db).AbsoluteUri
+  $env:TURSO_AUTH_TOKEN = "unused-local-dev"
+  npx tsx $_.FullName
+}
+Remove-Item -Recurse -Force $tmpDir
 ```
 
-### Actual Automated Test Results
+> **Windows PowerShell tip:** Do **not** use `$env:TURSO_DATABASE_URL = ""` to disable `backend/.env` — PowerShell 5.1 deletes empty env vars, allowing `dotenv` to load `.env`. Pass an explicit `file:` URI instead.
+
+### Latest Verified Test Results (19 Backend Suites — 206/206 Checks)
 
 | Suite | Result | Checks |
 |---|---|---|
-| `agent_quality.test.ts` | PASS | 10/10 |
+| `agent_quality.test.ts` *(deterministic fallback)* | PASS | 12/12 |
+| `auth_error_handling.test.ts` | PASS | 7/7 |
 | `commerce_api.test.ts` | PASS | 16/16 |
 | `confirmation_safety.test.ts` | PASS | 12/12 |
-| `group_orders.test.ts` | PASS | 13/13 |
+| `cors_security.test.ts` | PASS | 14/14 |
+| `group_orders.test.ts` | PASS | 19/19 |
 | `guardrails_verification.test.ts` | PASS | 14/14 |
 | `integration.test.ts` | PASS | 9/9 |
-| `llm_resilience.test.ts` (mocked LLM) | PASS | 9/9 |
+| `jwt_config.test.ts` | PASS | 8/8 |
+| `llm_resilience.test.ts` *(mocked fetch + `thoughtSignature`)* | PASS | 17/17 |
 | `mcp_audit.test.ts` | PASS | 11/11 |
-| `order_lifecycle.test.ts` | PASS | 12/12 |
-| `persistence_restart.test.ts` | PASS | All passed (0 failed) |
+| `mcp_error_forwarding.test.ts` | PASS | 6/6 |
+| `order_lifecycle.test.ts` | PASS | 16/16 |
+| `persistence_restart.test.ts` | PASS | 8/8 |
+| `production_readiness.test.ts` | PASS | 9/9 |
+| `rate_limit.test.ts` | PASS | 6/6 |
 | `remaining_issues.test.ts` | PASS | 6/6 |
 | `strict_budget_qty.test.ts` | PASS | 9/9 |
 | `task2_search_ordering.test.ts` | PASS | 7/7 |
-| **Total Backend Suites** | **PASS** | **13/13 suites passed** |
-| **Backend `tsc` build** | **PASS** | Exit 0 |
-| **Frontend `tsc --noEmit`** | **PASS** | Exit 0 |
-| **Frontend `eslint`** | **PASS** | Exit 0 |
-| **Frontend `next build`** | **PASS** | Exit 0 |
-| **Live Browser UI E2E (`localhost:3000`)** | **PASS** | Auth, search, menu guardrails, cart, checkout, tracking, cancel, chat clarification; 0 console errors |
+| **Total Backend Suites** | **PASS** | **19/19 suites (206/206 checks)** |
+| **Backend `tsc` & `npm run build`** | **PASS** | Exit 0 |
+| **Backend `npm audit --omit=dev`** | **PASS** | 0 vulnerabilities (unused `prisma` removed) |
+| **Frontend `tsc --noEmit`, `eslint`, `next build`** | **PASS** | Exit 0 |
+| **Frontend `npm audit --omit=dev`** | **PASS** | 0 vulnerabilities |
 
-### 40-Intent Evaluation Report (M6)
+### 42-Intent Evaluation Report (M6)
 
-Full report saved to `backend/evals/eval_results.json`. Evaluated on **all 40 intents** from `data/twiggy_genie_v1/intents.json`:
+Full report saved to `backend/evals/eval_results.json`. Evaluated on **all 42 intents** from `data/twiggy_genie_v1/intents.json`, validating `max_total` against **final payable `cart.total`** (subtotal + 5% GST + delivery fee):
 
 | Run | Provider / Model | Task Success | Constraint Violations | Avg Tool Calls | Avg Latency | Cost (USD) |
 |---|---|---|---|---|---|---|
-| Initial run | `fallback / deterministic-mcp-v1` | **38/40 (95.0%)** | 2 (5.0%) | 2.28 | 19 ms | $0.00000 |
-| **Latest run (2026-12-24)** | **`fallback / deterministic-mcp-v1`** | **40/40 (100.0%)** | **0 (0.0%)** | **2.38** | **20 ms** | **$0.00000** |
+| Initial run (legacy) | `fallback / deterministic-mcp-v1` | 38/40 (95.0%) | 2 (5.0%) | 2.28 | 19 ms | $0.00000 |
+| **Latest run (42 intents, final payable total)** | **`fallback / deterministic-mcp-v1`** | **42/42 (100.0%)** | **0 (0.0%)** | **2.26** | **161 ms** | **$0.00000** |
 
-> **Honesty note:** No external LLM API key was configured in the local run environment, so the numbers above reflect the built-in `deterministic-mcp-v1` fallback engine executing the real MCP tool pipeline and SQLite guardrails end-to-end. **Live LLM evaluation has not been performed yet.** Set `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY` in `backend/.env` and re-run `npm run eval` to benchmark any live LLM provider with token & cost reporting.
-
-### What Failed in the Initial Eval & What We Changed
-- **Intents #13 & #27 (`"a dessert under 150"`):** `parseQuantity()` used an optional unit group (`\b(\d{1,2})\s*(?:plates?)?`), which matched `15` inside `150` and added **15× Fruit Custard / Gulab Jamun (₹1,500 > ₹150)**.  
-  **Fix:** Strip price/ETA/budget clauses before parsing quantities and enforce trailing word boundaries on quantity digits.
-- **Intent #01 (`"order something spicy under 300 that arrives in 30 minutes"`):** The named-restaurant regex `/(?:from|at)\s+([A-Za-z][A-Za-z\s]+\d+)/i` matched `"at arrives in 30"` inside `"that arrives in 30"`.  
-  **Fix:** Require word boundary `\b(?:from|at)\b` and capitalized restaurant name pattern.
-
----
-
-## AI Usage Log
-
-| Area | How AI Was Used | Verification Performed |
-|---|---|---|
-| Architecture & Scaffolding | Assisted with Express API, MCP Streamable HTTP server, Next.js UI, and SQLite schema design | Reviewed source files, ran TypeScript compilation & ESLint |
-| Guardrails & Security | Assisted with code-enforced allergen/diet checks, SHA-256 `confirmation_id` gates, and prompt-injection sanitizer | Verified by `guardrails_verification.test.ts`, `confirmation_safety.test.ts`, and `mcp_audit.test.ts` |
-| Regression Tests & Eval | Assisted with drafting automated test suites and fixing parser bugs surfaced by the 40-intent eval | Re-ran all 13 backend suites (13/13 pass) and 40-intent eval (40/40 pass) |
-| Final Audit & Fixes (2026-12-24) | Performed full codebase, MCP, backend, frontend, docs, and security audit; fixed group-order `NaN` quantity check, mobile cart drawer auto-close, unavailable-dish button blocking, and finalized-group UI banner | Verified via live `/mcp` probe, live browser UI test, backend tests, `tsc`, `eslint`, and `next build` |
+> **Honesty note:** No live LLM API key (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`) is configured in the current environment or on Render. All evaluation figures above reflect **`fallback / deterministic-mcp-v1`**, NOT a live LLM. **Gemini is NOT active yet.** Set `GEMINI_API_KEY` and re-run `npm run eval` to record live LLM task success, violation rate, latency, and cost.
 
 ---
 
 ## Local Setup
 
 ### Prerequisites
-- Node.js **22.5+** (built-in `node:sqlite`; tested on Node 24.9.0)
+- Node.js **22.5+** (backend `engines` specifies `>=22.5.0`; tested on Node 24)
+- Optional (for Turso Cloud CLI on Windows): `tursodatabase/turso-cli` built via Go (`go install github.com/tursodatabase/turso-cli/cmd/turso@latest`)
 
 ### 1. Backend (API + MCP Server)
 ```bash
 cd backend
 npm install
 cp .env.example .env
-npm run seed      # Seeds 120 restaurants & 3,000 dishes (also auto-runs on startup)
-npm test          # Runs 8 integration & real MCP Streamable HTTP client tests
-npm run eval      # Runs all 40 sample intents end-to-end
+# Leave TURSO_DATABASE_URL blank for local SQLite (auto-seeds 120 restaurants & 3,000 dishes on startup)
+npm test          # Runs integration.test.ts (9 tests)
+npm run eval      # Runs all 42 intents end-to-end
 npm run dev       # http://localhost:5000 (MCP at http://localhost:5000/mcp)
 ```
 
@@ -233,54 +237,49 @@ cd frontend
 npm install
 npm run dev       # http://localhost:3000
 ```
-Click **Quick Start Demo (Aarav · Bengaluru · Veg · No Peanuts)** to jump straight in!
 
 ---
 
-## Deployment
+## Deployment Steps (Turso Cloud + Render + Vercel)
 
-- **Backend:** Deploy `backend/` on **Render** (blueprint included in `render.yaml`) or Railway with `NODE_VERSION=22.14.0`, `JWT_SECRET`, and optional `GEMINI_API_KEY` / `GROQ_API_KEY`.
-- **Frontend:** Deploy `frontend/` on **Vercel** with `NEXT_PUBLIC_API_URL=https://<your-backend-url>` set **at build time**.
+1. **Turso Cloud:**
+   - Create a dedicated production database (`turso db create twiggy-genie-prod`), get its `libsql://` URL (`turso db show --url twiggy-genie-prod`), and mint a token (`turso db tokens create twiggy-genie-prod`).
+   - Do **not** use `wss://` or `ws://` URLs (use `libsql://` or `https://`).
+2. **Render Backend ([render.yaml](./render.yaml)):**
+   - Configure `NODE_ENV=production`, `NODE_VERSION=22.14.0`, `JWT_SECRET` (auto-generated or strong ≥32-char secret), `ORDER_STEP_SECONDS=12`, `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `FRONTEND_ORIGIN` (your exact Vercel `https://` origin), and `GEMINI_API_KEY` (if enabling live Gemini).
+   - Commit and push your changes so Render deploys the new commit (replacing older `7f44c1a`).
+   - Confirm first boot logs seed 120 restaurants and 3,000 dishes into Turso and verify `/health`, `/api/chat/provider`, rate-limit headers (`X-RateLimit-*`), CORS, and `/mcp`.
+3. **Vercel Frontend:**
+   - Import the repo with **Root Directory = `frontend`**.
+   - Set `NEXT_PUBLIC_API_URL=https://<your-render-service>.onrender.com` **before** running the build.
+   - Verify end-to-end login, catalog search, cart, Genie chat (live LLM + traces), order preview/confirm, live SSE tracking, and `/group/[code]`.
 
 ### Live Backend Verification Commands (`https://twiggy-genie-t1u3.onrender.com`)
 
-**Bash (`curl` + `jq`):**
 ```bash
 BASE="https://twiggy-genie-t1u3.onrender.com"
 
-# 1. Health check
+# 1. Health check (confirm restaurants: 120, dishes: 3000)
 curl -sS "$BASE/health"
 
-# 2. Mint an eval Bearer token (requires Content-Type: application/json, diet, and city)
+# 2. Check active agent provider (gemini when GEMINI_API_KEY is configured, else fallback)
+curl -sS "$BASE/api/chat/provider"
+
+# 3. Mint an eval Bearer token
 TOKEN=$(curl -sS -X POST "$BASE/api/eval/token" \
   -H "Content-Type: application/json" \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}' \
   | jq -r '.token')
 
-# 3. MCP initialize (requires Authorization: Bearer and Accept: application/json, text/event-stream)
+# 4. MCP initialize & tools/list (expect 11 tools)
 curl -sS -X POST "$BASE/mcp" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
   -H "Authorization: Bearer $TOKEN" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"verify","version":"1.0.0"}}}'
-
-# 4. MCP tools/list
 curl -sS -X POST "$BASE/mcp" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
   -H "Authorization: Bearer $TOKEN" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
-```
-
-**Windows PowerShell:**
-```powershell
-$base = "https://twiggy-genie-t1u3.onrender.com"
-Invoke-RestMethod "$base/health"
-$tok = (Invoke-RestMethod "$base/api/eval/token" -Method POST -ContentType "application/json" `
-  -Body '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}').token
-$headers = @{ Accept = "application/json, text/event-stream"; Authorization = "Bearer $tok" }
-(Invoke-WebRequest "$base/mcp" -Method POST -ContentType "application/json" -Headers $headers `
-  -Body '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"verify","version":"1.0.0"}}}' -UseBasicParsing).Content
-(Invoke-WebRequest "$base/mcp" -Method POST -ContentType "application/json" -Headers $headers `
-  -Body '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' -UseBasicParsing).Content
 ```

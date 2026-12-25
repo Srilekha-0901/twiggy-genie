@@ -47,7 +47,7 @@ interface IntentEvalResult {
 }
 
 async function runEvals() {
-  getDb(); // ensure schema & seed
+  await getDb(); // ensure schema & seed
   const intentsPath = path.join(CONFIG.DATA_DIR, "intents.json");
   const intents = JSON.parse(fs.readFileSync(intentsPath, "utf8")) as EvalIntent[];
   const limit = Number(process.env.EVAL_LIMIT || intents.length);
@@ -65,7 +65,7 @@ async function runEvals() {
   console.log(`\nRunning Twiggy Genie Evals on ${selected.length} intents...\n`);
 
   for (const intent of selected) {
-    const { user } = createEvalUser({
+    const { user } = await createEvalUser({
       diet: intent.profile.diet,
       allergens: intent.profile.allergens,
       city: intent.profile.city,
@@ -75,8 +75,8 @@ async function runEvals() {
     const t0 = Date.now();
     const out = await runGenieTurn(user, intent.text, {}, { persist: true });
     const latencyMs = Date.now() - t0;
-    const cart = getCart(user);
-    const orders = listOrders(user);
+    const cart = await getCart(user);
+    const orders = await listOrders(user);
     providerLabel = out.provider;
     modelLabel = out.model;
 
@@ -101,11 +101,10 @@ async function runEvals() {
       }
     }
 
-    // Check max_total constraint (item subtotal or total if non-empty cart)
+    // Check max_total constraint against final payable total (subtotal + GST + delivery fee)
     if (intent.expect.max_total !== undefined && cart.items.length > 0) {
-      // Allow slight tax/delivery variance if dish subtotal fits, OR strict check on subtotal
-      if (cart.subtotal > intent.expect.max_total) {
-        violations.push(`MAX_TOTAL_EXCEEDED: cart subtotal ₹${cart.subtotal} > ₹${intent.expect.max_total}`);
+      if (cart.total > intent.expect.max_total) {
+        violations.push(`MAX_TOTAL_EXCEEDED: cart total ₹${cart.total} > ₹${intent.expect.max_total} (subtotal ₹${cart.subtotal}, tax ₹${cart.tax}, delivery ₹${cart.delivery_fee})`);
       }
     }
 

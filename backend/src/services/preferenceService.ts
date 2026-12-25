@@ -67,8 +67,10 @@ const CITY_WEATHER_PROFILES: Record<
   },
 };
 
-export function getUsualOrderSuggestion(user: UserProfile): UsualOrderSuggestion | null {
-  const pastOrders = listOrders(user).filter((o) => o.status !== "CANCELLED");
+export async function getUsualOrderSuggestion(
+  user: UserProfile
+): Promise<UsualOrderSuggestion | null> {
+  const pastOrders = (await listOrders(user)).filter((o) => o.status !== "CANCELLED");
   if (pastOrders.length === 0) return null;
 
   const restCounts = new Map<
@@ -127,7 +129,9 @@ export function getUsualOrderSuggestion(user: UserProfile): UsualOrderSuggestion
   };
 }
 
-export function getContextSuggestions(user: UserProfile): ContextSuggestions {
+export async function getContextSuggestions(
+  user: UserProfile
+): Promise<ContextSuggestions> {
   // IST is UTC+5:30
   const now = new Date();
   const istMs = now.getTime() + 5.5 * 60 * 60 * 1000;
@@ -166,7 +170,7 @@ export function getContextSuggestions(user: UserProfile): ContextSuggestions {
     preferSpicy: false,
   };
 
-  let dishes = searchSafeDishes(user, {
+  let dishes = await searchSafeDishes(user, {
     city: user.city,
     cuisine: cuisineHint,
     max_price: Math.max(250, Math.min(user.budget, 450)),
@@ -175,7 +179,7 @@ export function getContextSuggestions(user: UserProfile): ContextSuggestions {
   });
 
   if (dishes.length < 3) {
-    dishes = searchSafeDishes(user, {
+    dishes = await searchSafeDishes(user, {
       city: user.city,
       max_price: Math.max(300, user.budget),
       limit: 6,
@@ -193,6 +197,6 @@ export function getContextSuggestions(user: UserProfile): ContextSuggestions {
     },
     headline,
     dishes,
-    usual: getUsualOrderSuggestion(user),
+    usual: await getUsualOrderSuggestion(user),
   };
 }

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { CONFIG } from "../config";
-import { getDb } from "../db";
+import { getDb, type DbExecutor } from "../db";
 import type { CartItem, CartSummary, UserProfile } from "../types";
 import { calculateEtaMinutes } from "../utils/geo";
 import { getDishWithRestaurant } from "./catalogService";
@@ -47,20 +47,22 @@ export function calculatePayableBreakdown(subtotal: number): {
   return { subtotal: cleanSubtotal, tax, delivery_fee, total };
 }
 
-export function getCart(user: UserProfile): CartSummary {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      "SELECT dish_id, quantity FROM cart_items WHERE user_id = ? ORDER BY added_at ASC"
-    )
-    .all(user.id) as unknown as CartRow[];
+export async function getCart(
+  user: UserProfile,
+  exec?: DbExecutor
+): Promise<CartSummary> {
+  const db = exec ?? (await getDb());
+  const rows = await db.queryAll<CartRow>(
+    "SELECT dish_id, quantity FROM cart_items WHERE user_id = ? ORDER BY added_at ASC",
+    [user.id]
+  );
 
   const items: CartItem[] = [];
   const restMap = new Map<string, { id: string; name: string; is_open: boolean }>();
   const warnings: string[] = [];
 
   for (const row of rows) {
-    const entry = getDishWithRestaurant(row.dish_id);
+    const entry = await getDishWithRestaurant(row.dish_id, db);
     if (!entry) continue;
     const { dish, restaurant } = entry;
     const eta = calculateEtaMinutes(
@@ -84,6 +86,7 @@ export function getCart(user: UserProfile): CartSummary {
       is_open: restaurant.is_open,
     });
 
+    const quantity = Number(row.quantity);
     items.push({
       dish_id: dish.id,
       restaurant_id: restaurant.id,
@@ -95,8 +98,8 @@ export function getCart(user: UserProfile): CartSummary {
       spice_level: dish.spice_level,
       allergens: dish.allergens,
       unit_price: dish.price,
-      quantity: row.quantity,
-      line_total: Math.round(dish.price * row.quantity * 100) / 100,
+      quantity,
+      line_total: Math.round(dish.price * quantity * 100) / 100,
       prep_minutes: dish.prep_minutes,
       eta_minutes: eta.eta_minutes,
     });
@@ -141,11 +144,12 @@ export function getCart(user: UserProfile): CartSummary {
   };
 }
 
-export function addToCart(
+export async function addToCart(
   user: UserProfile,
   dishId: string,
-  quantity = 1
-): CartSummary {
+  quantity = 1,
+  exec?: DbExecutor
+): Promise<CartSummary> {
   const qty = Math.floor(Number(quantity));
   if (!Number.isFinite(qty) || qty < 1 || qty > 50) {
     throw Object.assign(new Error("Quantity must be between 1 and 50"), {
@@ -153,7 +157,8 @@ export function addToCart(
     });
   }
 
-  const entry = getDishWithRestaurant(dishId);
+  const db = exec ?? (await getDb());
+  const entry = await getDishWithRestaurant(dishId, db);
   if (!entry) {
     throw Object.assign(new Error(`Dish "${dishId}" not found`), {
       status: 404,
@@ -166,32 +171,33 @@ export function addToCart(
     throw new GuardrailError(safety.violations, 400);
   }
 
-  const db = getDb();
-  const existing = db
-    .prepare("SELECT quantity FROM cart_items WHERE user_id = ? AND dish_id = ?")
-    .get(user.id, entry.dish.id) as unknown as { quantity: number } | undefined;
+  const existing = await db.queryOne<{ quantity: number }>(
+    "SELECT quantity FROM cart_items WHERE user_id = ? AND dish_id = ?",
+    [user.id, entry.dish.id]
+  );
 
-  const newQty = (existing?.quantity ?? 0) + qty;
+  const newQty = Number(existing?.quantity ?? 0) + qty;
   if (newQty > 50) {
     throw Object.assign(new Error("Maximum 50 units per dish in cart"), {
       status: 400,
     });
   }
 
-  db.prepare(`
-    INSERT INTO cart_items (user_id, dish_id, quantity, added_at)
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(user_id, dish_id) DO UPDATE SET quantity = excluded.quantity
-  `).run(user.id, entry.dish.id, newQty, new Date().toISOString());
+  await db.run(
+    `INSERT INTO cart_items (user_id, dish_id, quantity, added_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id, dish_id) DO UPDATE SET quantity = excluded.quantity`,
+    [user.id, entry.dish.id, newQty, new Date().toISOString()]
+  );
 
-  return getCart(user);
+  return getCart(user, db);
 }
 
-export function updateCartQuantity(
+export async function updateCartQuantity(
   user: UserProfile,
   dishId: string,
   quantity: number
-): CartSummary {
+): Promise<CartSummary> {
   const qty = Math.floor(Number(quantity));
   if (!Number.isFinite(qty) || qty < 0 || qty > 50) {
     throw Object.assign(new Error("Quantity must be between 0 and 50"), {
@@ -199,17 +205,17 @@ export function updateCartQuantity(
     });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const canonicalId = dishId.toUpperCase();
   if (qty === 0) {
-    db.prepare("DELETE FROM cart_items WHERE user_id = ? AND UPPER(dish_id) = ?").run(
-      user.id,
-      canonicalId
+    await db.run(
+      "DELETE FROM cart_items WHERE user_id = ? AND UPPER(dish_id) = ?",
+      [user.id, canonicalId]
     );
-    return getCart(user);
+    return getCart(user, db);
   }
 
-  const entry = getDishWithRestaurant(canonicalId);
+  const entry = await getDishWithRestaurant(canonicalId, db);
   if (!entry) {
     throw Object.assign(new Error(`Dish "${dishId}" not found`), {
       status: 404,
@@ -221,26 +227,30 @@ export function updateCartQuantity(
     throw new GuardrailError(safety.violations, 400);
   }
 
-  db.prepare(`
-    INSERT INTO cart_items (user_id, dish_id, quantity, added_at)
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(user_id, dish_id) DO UPDATE SET quantity = excluded.quantity
-  `).run(user.id, entry.dish.id, qty, new Date().toISOString());
-
-  return getCart(user);
-}
-
-export function removeFromCart(user: UserProfile, dishId: string): CartSummary {
-  const db = getDb();
-  db.prepare("DELETE FROM cart_items WHERE user_id = ? AND UPPER(dish_id) = UPPER(?)").run(
-    user.id,
-    dishId
+  await db.run(
+    `INSERT INTO cart_items (user_id, dish_id, quantity, added_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id, dish_id) DO UPDATE SET quantity = excluded.quantity`,
+    [user.id, entry.dish.id, qty, new Date().toISOString()]
   );
-  return getCart(user);
+
+  return getCart(user, db);
 }
 
-export function clearCart(user: UserProfile): CartSummary {
-  const db = getDb();
-  db.prepare("DELETE FROM cart_items WHERE user_id = ?").run(user.id);
-  return getCart(user);
+export async function removeFromCart(
+  user: UserProfile,
+  dishId: string
+): Promise<CartSummary> {
+  const db = await getDb();
+  await db.run(
+    "DELETE FROM cart_items WHERE user_id = ? AND UPPER(dish_id) = UPPER(?)",
+    [user.id, dishId]
+  );
+  return getCart(user, db);
+}
+
+export async function clearCart(user: UserProfile): Promise<CartSummary> {
+  const db = await getDb();
+  await db.run("DELETE FROM cart_items WHERE user_id = ?", [user.id]);
+  return getCart(user, db);
 }

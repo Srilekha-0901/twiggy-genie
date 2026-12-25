@@ -13,15 +13,18 @@ interface TestResult {
   status: "PASS" | "FAIL";
 }
 
-function getDbOrder(orderId: string): { status: string; status_history_json: string } | undefined {
-  const db = getDb();
-  return db
-    .prepare("SELECT status, status_history_json FROM orders WHERE id = ?")
-    .get(orderId) as { status: string; status_history_json: string } | undefined;
+async function getDbOrder(
+  orderId: string
+): Promise<{ status: string; status_history_json: string } | undefined> {
+  const db = await getDb();
+  return db.queryOne<{ status: string; status_history_json: string }>(
+    "SELECT status, status_history_json FROM orders WHERE id = ?",
+    [orderId]
+  );
 }
 
 async function run() {
-  const app = createApp();
+  const app = await createApp();
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as { port: number };
@@ -100,7 +103,7 @@ async function run() {
       async () => {
         const order = await createOrder(userA.token);
         orderId = order.id;
-        const dbRow = getDbOrder(orderId);
+        const dbRow = await getDbOrder(orderId);
         const mcpRes = await mcpA.callTool({
           name: "track_order",
           arguments: { order_id: orderId },
@@ -126,7 +129,7 @@ async function run() {
           body: JSON.stringify({ status: "DELIVERED" }),
         });
         const body = (await resp.json()) as { code?: string };
-        const dbRow = getDbOrder(orderId);
+        const dbRow = await getDbOrder(orderId);
         assert.equal(resp.status, 400);
         assert.equal(body.code, "INVALID_TRANSITION");
         assert.equal(dbRow?.status, "PLACED");
@@ -145,7 +148,7 @@ async function run() {
           body: JSON.stringify({ status: "TELEPORTED" }),
         });
         const body = (await resp.json()) as { code?: string };
-        const dbRow = getDbOrder(orderId);
+        const dbRow = await getDbOrder(orderId);
         assert.equal(resp.status, 400);
         assert.equal(body.code, "INVALID_STATUS");
         assert.equal(dbRow?.status, "PLACED");
@@ -164,7 +167,7 @@ async function run() {
           body: JSON.stringify({ status: "ACCEPTED" }),
         });
         const body = (await resp.json()) as { code?: string };
-        const dbRow = getDbOrder(orderId);
+        const dbRow = await getDbOrder(orderId);
         assert.equal(resp.status, 401);
         assert.equal(body.code, "AUTH_REQUIRED");
         assert.equal(dbRow?.status, "PLACED");
@@ -190,7 +193,7 @@ async function run() {
           method: "POST",
           headers: { Authorization: `Bearer ${userB.token}` },
         });
-        const dbRow = getDbOrder(orderId);
+        const dbRow = await getDbOrder(orderId);
         assert.equal(rPatch.status, 404);
         assert.equal(rAdv.status, 404);
         assert.equal(rCancel.status, 404);
@@ -227,7 +230,7 @@ async function run() {
           });
           const fetchedOrder = (await getResp.json()) as { status: string; total: number };
 
-          const dbRow = getDbOrder(orderId);
+          const dbRow = await getDbOrder(orderId);
           assert.ok(dbRow);
           const dbHistory = JSON.parse(dbRow.status_history_json) as { status: string }[];
 
@@ -264,7 +267,7 @@ async function run() {
           body: JSON.stringify({ status: "PREPARING" }),
         });
         const body = (await resp.json()) as { code?: string };
-        const dbRow = getDbOrder(orderId);
+        const dbRow = await getDbOrder(orderId);
         const mcpRes = await mcpA.callTool({
           name: "track_order",
           arguments: { order_id: orderId },
@@ -293,7 +296,7 @@ async function run() {
           name: "cancel_order",
           arguments: { order_id: orderId },
         });
-        const dbRow = getDbOrder(orderId);
+        const dbRow = await getDbOrder(orderId);
         assert.equal(restResp.status, 400);
         assert.equal(Boolean(mcpRes.isError), true);
         assert.equal(dbRow?.status, "DELIVERED");
@@ -319,7 +322,7 @@ async function run() {
           body: JSON.stringify({ status: "ACCEPTED" }),
         });
         const body = (await resp.json()) as { code?: string };
-        const dbRow = getDbOrder(cancelOrderObj.id);
+        const dbRow = await getDbOrder(cancelOrderObj.id);
         const restGet = (await (
           await fetch(`${baseUrl}/api/orders/${cancelOrderObj.id}`, {
             headers: { Authorization: `Bearer ${userA.token}` },
@@ -330,6 +333,157 @@ async function run() {
         assert.equal(dbRow?.status, "CANCELLED");
         assert.equal(restGet.status, "CANCELLED");
         return `HTTP ${resp.status} (${body.code}), DB=${dbRow?.status}, REST=${restGet.status}`;
+      }
+    );
+
+    // Helper to force two concurrent HTTP requests to both read stale status before either UPDATE runs.
+    async function withOrderUpdateBarrier<T>(fn: () => Promise<T>): Promise<T> {
+      const db = await getDb();
+      const origRun = db.run.bind(db);
+      let arrived = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const timer = setTimeout(release, 1000);
+      db.run = async (sql, args) => {
+        if (/^\s*UPDATE\s+orders\b/i.test(sql)) {
+          arrived++;
+          if (arrived >= 2) release();
+          await gate;
+        }
+        return origRun(sql, args);
+      };
+      try {
+        return await fn();
+      } finally {
+        clearTimeout(timer);
+        release();
+        db.run = origRun;
+      }
+    }
+
+    // 9. Two simultaneous cancel requests reading PLACED cannot both succeed
+    await runCase(
+      "9. Concurrent double-cancel returns [200, 409] with single CANCELLED history entry",
+      "HTTP statuses [200, 409], DB=CANCELLED, history=2",
+      async () => {
+        const ord = await createOrder(userA.token);
+        const [r1, r2] = await withOrderUpdateBarrier(() =>
+          Promise.all([
+            fetch(`${baseUrl}/api/orders/${ord.id}/cancel`, {
+              method: "POST",
+              headers: { Authorization: `Bearer ${userA.token}` },
+            }),
+            fetch(`${baseUrl}/api/orders/${ord.id}/cancel`, {
+              method: "POST",
+              headers: { Authorization: `Bearer ${userA.token}` },
+            }),
+          ])
+        );
+        const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+        const dbRow = await getDbOrder(ord.id);
+        const history = JSON.parse(dbRow!.status_history_json) as { status: string }[];
+        assert.deepEqual(statuses, [200, 409]);
+        assert.equal(dbRow?.status, "CANCELLED");
+        assert.equal(history.length, 2);
+        return `statuses=${JSON.stringify(statuses)}, DB=${dbRow?.status}, history=${history.length}`;
+      }
+    );
+
+    // 10. Two simultaneous status updates reading PLACED cannot overwrite each other or duplicate history
+    await runCase(
+      "10. Concurrent double status update (PLACED -> ACCEPTED) returns [200, 409]",
+      "HTTP statuses [200, 409], DB=ACCEPTED, history=2",
+      async () => {
+        const ord = await createOrder(userA.token);
+        const [r1, r2] = await withOrderUpdateBarrier(() =>
+          Promise.all([
+            fetch(`${baseUrl}/api/orders/${ord.id}/status`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${userA.token}` },
+              body: JSON.stringify({ status: "ACCEPTED" }),
+            }),
+            fetch(`${baseUrl}/api/orders/${ord.id}/status`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${userA.token}` },
+              body: JSON.stringify({ status: "ACCEPTED" }),
+            }),
+          ])
+        );
+        const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+        const dbRow = await getDbOrder(ord.id);
+        const history = JSON.parse(dbRow!.status_history_json) as { status: string }[];
+        assert.deepEqual(statuses, [200, 409]);
+        assert.equal(dbRow?.status, "ACCEPTED");
+        assert.equal(history.length, 2);
+        return `statuses=${JSON.stringify(statuses)}, DB=${dbRow?.status}, history=${history.length}`;
+      }
+    );
+
+    // 11. Simultaneous cancel and status update cannot overwrite each other
+    await runCase(
+      "11. Concurrent cancel vs status update (PLACED -> ACCEPTED): exactly 1 wins",
+      "1x 200 and 1x 400/409, DB matches single winner, history=2",
+      async () => {
+        const ord = await createOrder(userA.token);
+        const [rCancel, rAccept] = await Promise.all([
+          fetch(`${baseUrl}/api/orders/${ord.id}/cancel`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${userA.token}` },
+          }),
+          fetch(`${baseUrl}/api/orders/${ord.id}/status`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${userA.token}` },
+            body: JSON.stringify({ status: "ACCEPTED" }),
+          }),
+        ]);
+        const okCount = [rCancel.status, rAccept.status].filter((s) => s === 200).length;
+        const failStatuses = [rCancel.status, rAccept.status].filter((s) => s !== 200);
+        const dbRow = await getDbOrder(ord.id);
+        const history = JSON.parse(dbRow!.status_history_json) as { status: string }[];
+        assert.equal(okCount, 1);
+        assert.equal(failStatuses.length, 1);
+        assert.ok(failStatuses[0] === 409 || failStatuses[0] === 400);
+        assert.equal(history.length, 2);
+        assert.ok(dbRow?.status === "CANCELLED" || dbRow?.status === "ACCEPTED");
+        return `cancel=${rCancel.status}, accept=${rAccept.status}, DB=${dbRow?.status}, history=${history.length}`;
+      }
+    );
+
+    // 12. Simultaneous cancel vs advance from PREPARING -> OUT_FOR_DELIVERY never overwrites OUT_FOR_DELIVERY
+    await runCase(
+      "12. Concurrent cancel vs advance from PREPARING preserves winner cleanly",
+      "Exactly 1 transition applied (OUT_FOR_DELIVERY or CANCELLED), history=4",
+      async () => {
+        const ord = await createOrder(userA.token);
+        for (const st of ["ACCEPTED", "PREPARING"] as const) {
+          const r = await fetch(`${baseUrl}/api/orders/${ord.id}/status`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${userA.token}` },
+            body: JSON.stringify({ status: st }),
+          });
+          assert.equal(r.status, 200);
+        }
+        const [rCancel, rAdvance] = await Promise.all([
+          fetch(`${baseUrl}/api/orders/${ord.id}/cancel`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${userA.token}` },
+          }),
+          fetch(`${baseUrl}/api/orders/${ord.id}/advance`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${userA.token}` },
+          }),
+        ]);
+        const dbRow = await getDbOrder(ord.id);
+        const history = JSON.parse(dbRow!.status_history_json) as { status: string }[];
+        assert.equal(rAdvance.status, 200);
+        assert.equal(history.length, 4);
+        assert.ok(
+          (dbRow?.status === "OUT_FOR_DELIVERY" && (rCancel.status === 409 || rCancel.status === 400)) ||
+            (dbRow?.status === "CANCELLED" && rCancel.status === 200)
+        );
+        return `cancel=${rCancel.status}, advance=${rAdvance.status}, DB=${dbRow?.status}, history=${history.length}`;
       }
     );
 

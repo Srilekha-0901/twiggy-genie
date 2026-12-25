@@ -10,14 +10,19 @@ import { getContextSuggestions } from "../services/preferenceService";
 
 const router = Router();
 
-router.get("/cuisines", (_req, res: Response) => {
-  return res.json({ cuisines: getCuisines() });
+router.get("/cuisines", async (_req, res: Response) => {
+  try {
+    return res.json({ cuisines: await getCuisines() });
+  } catch (err) {
+    console.error(`Load cuisines error (${(err as { code?: string })?.code || (err instanceof Error ? err.name : "UnknownError")})`);
+    return res.status(500).json({ error: "Internal server error" });
+  }
 });
 
-router.get("/restaurants", requireAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get("/restaurants", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const q = req.query;
-    const result = searchRestaurants(req.user!, {
+    const result = await searchRestaurants(req.user!, {
       city: typeof q.city === "string" ? q.city : undefined,
       cuisine: typeof q.cuisine === "string" ? q.cuisine : undefined,
       query: typeof q.query === "string" ? q.query : undefined,
@@ -33,15 +38,15 @@ router.get("/restaurants", requireAuth, (req: AuthenticatedRequest, res: Respons
     });
     return res.json(result);
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to search restaurants";
-    return res.status(500).json({ error: message });
+    console.error(`Search restaurants error (${(err as { code?: string })?.code || (err instanceof Error ? err.name : "UnknownError")})`);
+    return res.status(500).json({ error: "Internal server error" });
   }
 });
 
-router.get("/restaurants/:id/menu", requireAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get("/restaurants/:id/menu", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const q = req.query;
-    const result = getMenu(req.user!, String(req.params.id), {
+    const result = await getMenu(req.user!, String(req.params.id), {
       safe_only: q.safe_only === "true",
       veg_only: q.veg_only === "true",
       jain_only: q.jain_only === "true",
@@ -55,15 +60,19 @@ router.get("/restaurants/:id/menu", requireAuth, (req: AuthenticatedRequest, res
     return res.json(result);
   } catch (err) {
     const status = (err as { status?: number }).status ?? 500;
+    if (status >= 500) {
+      console.error(`Load menu error (${(err as { code?: string })?.code || (err instanceof Error ? err.name : "UnknownError")})`);
+      return res.status(status).json({ error: "Internal server error" });
+    }
     const message = err instanceof Error ? err.message : "Failed to load menu";
     return res.status(status).json({ error: message });
   }
 });
 
-router.get("/dishes", requireAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get("/dishes", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const q = req.query;
-    const dishes = searchSafeDishes(req.user!, {
+    const dishes = await searchSafeDishes(req.user!, {
       city: typeof q.city === "string" ? q.city : undefined,
       query: typeof q.query === "string" ? q.query : undefined,
       dish_name_only: true,
@@ -79,18 +88,18 @@ router.get("/dishes", requireAuth, (req: AuthenticatedRequest, res: Response) =>
     });
     return res.json({ dishes, total_found: dishes.length });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to search dishes";
-    return res.status(500).json({ error: message });
+    console.error(`Search dishes error (${(err as { code?: string })?.code || (err instanceof Error ? err.name : "UnknownError")})`);
+    return res.status(500).json({ error: "Internal server error" });
   }
 });
 
-router.get("/suggestions", requireAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get("/suggestions", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const suggestions = getContextSuggestions(req.user!);
+    const suggestions = await getContextSuggestions(req.user!);
     return res.json(suggestions);
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to load suggestions";
-    return res.status(500).json({ error: message });
+    console.error(`Load suggestions error (${(err as { code?: string })?.code || (err instanceof Error ? err.name : "UnknownError")})`);
+    return res.status(500).json({ error: "Internal server error" });
   }
 });
 

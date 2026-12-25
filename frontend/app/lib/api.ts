@@ -188,6 +188,7 @@ export interface GroupOrderView {
   blocked_allergens: string[];
   status: string;
   share_path: string;
+  share_url?: string;
   items: {
     id: string;
     participant_name: string;
@@ -228,7 +229,11 @@ export async function apiRequest<T>(
   }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error((data as { error?: string }).error || `Request failed (${resp.status})`);
+    const err = Object.assign(
+      new Error((data as { error?: string }).error || `Request failed (${resp.status})`),
+      { status: resp.status, code: (data as { code?: string }).code }
+    );
+    throw err;
   }
   return data as T;
 }

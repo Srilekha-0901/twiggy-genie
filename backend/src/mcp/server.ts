@@ -75,7 +75,23 @@ export async function handleMcpRequest(
     return;
   }
 
-  const user = authenticateUserFromToken(token);
+  let user: UserProfile | null;
+  try {
+    user = await authenticateUserFromToken(token);
+  } catch (err) {
+    const errCode = (err as { code?: string })?.code;
+    const errName = err instanceof Error ? err.name : "UnknownError";
+    console.error(`MCP authentication database error (${errCode || errName})`);
+    res.status(500).json({
+      jsonrpc: "2.0",
+      error: {
+        code: -32603,
+        message: "Internal MCP server error",
+      },
+      id: null,
+    });
+    return;
+  }
   if (!user) {
     res.setHeader("WWW-Authenticate", 'Bearer realm="twiggy-genie-mcp", error="invalid_token"');
     res.status(401).json({
@@ -103,7 +119,9 @@ export async function handleMcpRequest(
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
   } catch (err) {
-    console.error("MCP request error:", err);
+    const errCode = (err as { code?: string })?.code;
+    const errName = err instanceof Error ? err.name : "UnknownError";
+    console.error(`MCP request error (${errCode || errName})`);
     if (!res.headersSent) {
       res.status(500).json({
         jsonrpc: "2.0",

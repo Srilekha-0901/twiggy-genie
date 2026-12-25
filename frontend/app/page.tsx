@@ -259,10 +259,28 @@ export default function HomePage() {
         if (cancelled) return;
         setToken(saved);
         setUser(res.user);
-        await loadWorkspaceData(saved, res.user);
+        try {
+          await loadWorkspaceData(saved, res.user);
+        } catch (err) {
+          if (!cancelled) {
+            showToast(
+              err instanceof Error ? err.message : "Failed to load workspace data",
+              "err"
+            );
+          }
+        }
       })
-      .catch(() => {
-        localStorage.removeItem("twiggy_token");
+      .catch((err) => {
+        // Only clear the stored token on genuine auth rejection (401); keep it on transient outages.
+        const status = (err as { status?: number })?.status;
+        if (status === 401) {
+          localStorage.removeItem("twiggy_token");
+        } else if (!cancelled) {
+          showToast(
+            err instanceof Error ? err.message : "Unable to verify session right now.",
+            "err"
+          );
+        }
       })
       .finally(() => {
         if (!cancelled) setBooting(false);
@@ -274,7 +292,7 @@ export default function HomePage() {
       for (const es of mapRef.values()) es.close();
       mapRef.clear();
     };
-  }, [loadWorkspaceData]);
+  }, [loadWorkspaceData, showToast]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -307,12 +325,15 @@ export default function HomePage() {
     };
   }, [tab, token, restQuery, restCuisine, restIncludeClosed, showToast]);
 
-  // Keep the open Group Order modal synced with friends' additions
+  // Keep the open Group Order modal synced with friends' additions while OPEN
+  const groupModalCode = groupModal?.code;
+  const groupModalStatus = groupModal?.status;
   useEffect(() => {
-    if (!groupModal) return;
+    if (!groupModalCode || groupModalStatus !== "OPEN") return;
     let cancelled = false;
+    const encodedCode = encodeURIComponent(groupModalCode);
     const interval = setInterval(() => {
-      apiRequest<{ group: GroupOrderView }>(`/api/group-orders/${groupModal.code}`)
+      apiRequest<{ group: GroupOrderView }>(`/api/group-orders/${encodedCode}`)
         .then((res) => {
           if (!cancelled) setGroupModal(res.group);
         })
@@ -324,13 +345,20 @@ export default function HomePage() {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [groupModal]);
+  }, [groupModalCode, groupModalStatus]);
 
   const handleAuth = async (authedUser: UserProfile, authedToken: string) => {
     localStorage.setItem("twiggy_token", authedToken);
     setToken(authedToken);
     setUser(authedUser);
-    await loadWorkspaceData(authedToken, authedUser);
+    try {
+      await loadWorkspaceData(authedToken, authedUser);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Failed to load workspace data",
+        "err"
+      );
+    }
   };
 
   const handleLogout = () => {
@@ -727,10 +755,17 @@ export default function HomePage() {
 
   const handleClearChat = async () => {
     if (!token) return;
-    await apiRequest("/api/chat/history", { method: "DELETE" }, token);
-    setMessages([]);
-    setPreview(null);
-    showToast("Started a new chat");
+    try {
+      await apiRequest("/api/chat/history", { method: "DELETE" }, token);
+      setMessages([]);
+      setPreview(null);
+      showToast("Started a new chat");
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Failed to clear chat history",
+        "err"
+      );
+    }
   };
 
   if (booting) {

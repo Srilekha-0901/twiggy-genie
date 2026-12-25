@@ -7,7 +7,7 @@ import { getDb } from "../src/db";
 import { stopAllOrderSimulations } from "../src/services/orderService";
 
 async function runTests() {
-  const app = createApp();
+  const app = await createApp();
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as { port: number };
@@ -94,9 +94,9 @@ async function runTests() {
       assert.equal(peanut.status, 400);
       assert.equal(((await peanut.json()) as { code: string }).code, "ALLERGEN_VIOLATION");
 
-      const closedDish = getDb()
-        .prepare("SELECT id FROM dishes WHERE restaurant_id = 'R013' LIMIT 1")
-        .get() as { id: string };
+      const closedDish = (await (await getDb()).queryOne<{ id: string }>(
+        "SELECT id FROM dishes WHERE restaurant_id = 'R013' LIMIT 1"
+      ))!;
       const closed = await fetch(`${baseUrl}/api/group-orders/${groupCode}/items`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -184,8 +184,8 @@ async function runTests() {
         body: JSON.stringify({ participant_name: "Guest", dish_id: "D0001", quantity: 1 }),
       });
 
-      const db = getDb();
-      db.prepare("UPDATE restaurants SET is_open = 0 WHERE id = 'R001'").run();
+      const db = await getDb();
+      await db.run("UPDATE restaurants SET is_open = 0 WHERE id = 'R001'");
       try {
         const fin = await fetch(`${baseUrl}/api/group-orders/${g2.code}/finalize`, {
           method: "POST",
@@ -193,18 +193,19 @@ async function runTests() {
         });
         assert.equal(fin.status, 400);
         assert.equal(((await fin.json()) as { code: string }).code, "RESTAURANT_CLOSED");
-        const statusRow = db
-          .prepare("SELECT status FROM group_orders WHERE code = ?")
-          .get(g2.code) as { status: string };
+        const statusRow = (await db.queryOne<{ status: string }>(
+          "SELECT status FROM group_orders WHERE code = ?",
+          [g2.code]
+        ))!;
         assert.equal(statusRow.status, "OPEN");
       } finally {
-        db.prepare("UPDATE restaurants SET is_open = 1 WHERE id = 'R001'").run();
+        await db.run("UPDATE restaurants SET is_open = 1 WHERE id = 'R001'");
       }
     });
 
     await test("10. Partial import failure (>50 qty cap on item 2) rolls back item 1, preserves pre-existing cart, stays OPEN, and retry succeeds", async () => {
       const u = await mint("veg", ["peanut"]);
-      const db = getDb();
+      const db = await getDb();
 
       // Host pre-existing cart: D0005 x 35, D0006 x 1 (must be completely preserved on failure!)
       await fetch(`${baseUrl}/api/cart/items`, {
@@ -255,9 +256,10 @@ async function runTests() {
       assert.equal(cartAfterFail.items.find((i) => i.dish_id === "D0006")?.quantity, 1, "Pre-existing D0006 must remain 1");
       assert.equal(cartAfterFail.item_count, 36);
 
-      const statusAfterFail = db
-        .prepare("SELECT status FROM group_orders WHERE code = ?")
-        .get(g.code) as { status: string };
+      const statusAfterFail = (await db.queryOne<{ status: string }>(
+        "SELECT status FROM group_orders WHERE code = ?",
+        [g.code]
+      ))!;
       assert.equal(statusAfterFail.status, "OPEN", "Failed import must leave status OPEN for retry");
 
       // Lower pre-existing D0005 to 10 so retry succeeds cleanly (10 + 20 = 30 <= 50)
@@ -289,7 +291,7 @@ async function runTests() {
 
     await test("11. Mid-loop SQLite failure rolls back item 1, preserves pre-existing cart, stays OPEN, and retry succeeds", async () => {
       const u = await mint("veg", ["peanut"]);
-      const db = getDb();
+      const db = await getDb();
 
       // Pre-existing host item
       await fetch(`${baseUrl}/api/cart/items`, {
@@ -317,7 +319,7 @@ async function runTests() {
       });
 
       // Simulate unexpected DB failure strictly when inserting item #2 (D0005)
-      db.exec(`
+      await db.exec(`
         CREATE TEMP TRIGGER fail_d0005_insert
         BEFORE INSERT ON cart_items
         WHEN NEW.user_id = '${u.user.id}' AND NEW.dish_id = 'D0005'
@@ -344,12 +346,13 @@ async function runTests() {
         assert.equal(cartAfterFail.items.find((i) => i.dish_id === "D0006")?.quantity, 2);
         assert.equal(cartAfterFail.item_count, 2);
 
-        const statusRow = db
-          .prepare("SELECT status FROM group_orders WHERE code = ?")
-          .get(g.code) as { status: string };
+        const statusRow = (await db.queryOne<{ status: string }>(
+          "SELECT status FROM group_orders WHERE code = ?",
+          [g.code]
+        ))!;
         assert.equal(statusRow.status, "OPEN");
       } finally {
-        db.exec("DROP TRIGGER IF EXISTS fail_d0005_insert;");
+        await db.exec("DROP TRIGGER IF EXISTS fail_d0005_insert;");
       }
 
       // Retry after DB recovers -> succeeds cleanly!
@@ -371,7 +374,7 @@ async function runTests() {
 
     await test("12. Status IMPORTING returns 409 GROUP_IMPORT_IN_PROGRESS without modifying host cart", async () => {
       const u = await mint("veg", ["peanut"]);
-      const db = getDb();
+      const db = await getDb();
 
       const gRes = await fetch(`${baseUrl}/api/group-orders`, {
         method: "POST",
@@ -385,7 +388,7 @@ async function runTests() {
         body: JSON.stringify({ participant_name: "A", dish_id: "D0001", quantity: 1 }),
       });
 
-      db.prepare("UPDATE group_orders SET status = 'IMPORTING' WHERE code = ?").run(g.code);
+      await db.run("UPDATE group_orders SET status = 'IMPORTING' WHERE code = ?", [g.code]);
 
       const res = await fetch(`${baseUrl}/api/group-orders/${g.code}/finalize`, {
         method: "POST",
@@ -404,7 +407,7 @@ async function runTests() {
 
     await test("13. Duplicate rows in group order summing >50 roll back completely & leave status OPEN", async () => {
       const u = await mint("veg", ["peanut"]);
-      const db = getDb();
+      const db = await getDb();
 
       const gRes = await fetch(`${baseUrl}/api/group-orders`, {
         method: "POST",
@@ -435,9 +438,10 @@ async function runTests() {
       ).json()) as { item_count: number };
       assert.equal(cart.item_count, 0, "First two 20x rows MUST be rolled back!");
 
-      const statusRow = db
-        .prepare("SELECT status FROM group_orders WHERE code = ?")
-        .get(g.code) as { status: string };
+      const statusRow = (await db.queryOne<{ status: string }>(
+        "SELECT status FROM group_orders WHERE code = ?",
+        [g.code]
+      ))!;
       assert.equal(statusRow.status, "OPEN");
     });
 
@@ -575,6 +579,225 @@ async function runTests() {
         assert.equal(cart.item_count, 0);
       } finally {
         await transport.close();
+      }
+    });
+
+    await test("17. Multi-participant import with duplicate & distinct dishes executes O(1) reads + M upserts (no O(N²))", async () => {
+      const host = await mint("veg", ["peanut"]);
+      const db = await getDb();
+
+      // Host already has D0001 x 2 in cart
+      const initCartRes = await fetch(`${baseUrl}/api/cart/items`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${host.token}` },
+        body: JSON.stringify({ dish_id: "D0001", quantity: 2 }),
+      });
+      assert.equal(initCartRes.status, 201);
+
+      // Look up 5 distinct safe veg peanut-free open dishes
+      const safeDishes = await db.queryAll<{ id: string; price: number }>(
+        `SELECT d.id, d.price FROM dishes d
+         JOIN restaurants r ON r.id = d.restaurant_id
+         WHERE r.is_open = 1 AND d.is_available = 1 AND d.veg_type = 'veg'
+           AND d.allergens_json NOT LIKE '%peanut%'
+         ORDER BY d.id ASC LIMIT 5`
+      );
+      assert.equal(safeDishes.length, 5);
+      const dishIds = safeDishes.map((d) => d.id);
+
+      const gRes = await fetch(`${baseUrl}/api/group-orders`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${host.token}` },
+        body: JSON.stringify({ title: "Query Count Bulk Test" }),
+      });
+      const g = (await gRes.json()) as { code: string };
+
+      // 12 group-order rows across 5 distinct dishes (multiple participants ordering same dishes)
+      const entries = [
+        { p: "Alice", id: dishIds[0]!, qty: 1 },
+        { p: "Bob", id: dishIds[0]!, qty: 2 },
+        { p: "Cara", id: dishIds[1]!, qty: 1 },
+        { p: "Dan", id: dishIds[1]!, qty: 3 },
+        { p: "Eve", id: dishIds[2]!, qty: 2 },
+        { p: "Fay", id: dishIds[2]!, qty: 1 },
+        { p: "Gus", id: dishIds[3]!, qty: 1 },
+        { p: "Hana", id: dishIds[3]!, qty: 2 },
+        { p: "Ivan", id: dishIds[4]!, qty: 1 },
+        { p: "Jules", id: dishIds[4]!, qty: 1 },
+        { p: "Kira", id: dishIds[0]!, qty: 1 },
+        { p: "Leo", id: dishIds[2]!, qty: 1 },
+      ];
+      const expectedAdded = entries.reduce((s, e) => s + e.qty, 0);
+      const expectedTotal =
+        Math.round(
+          entries.reduce((s, e) => {
+            const d = safeDishes.find((sd) => sd.id === e.id)!;
+            return s + d.price * e.qty;
+          }, 0) * 100
+        ) / 100;
+
+      for (const e of entries) {
+        const ir = await fetch(`${baseUrl}/api/group-orders/${g.code}/items`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ participant_name: e.p, dish_id: e.id, quantity: e.qty }),
+        });
+        assert.equal(ir.status, 201);
+      }
+
+      // Count SQL statements inside the finalize transaction (expected: 6 + 5 = 11 statements, vs ~150+ before)
+      let txQueries = 0;
+      const origTx = db.raw.transaction.bind(db.raw);
+      db.raw.transaction = (async (mode?: "write" | "read" | "deferred") => {
+        const tx = await origTx(mode);
+        const origExec = tx.execute.bind(tx);
+        tx.execute = (stmt) => {
+          txQueries++;
+          return origExec(stmt);
+        };
+        return tx;
+      }) as typeof db.raw.transaction;
+      let finRes: Response;
+      try {
+        finRes = await fetch(`${baseUrl}/api/group-orders/${g.code}/finalize`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${host.token}` },
+        });
+      } finally {
+        db.raw.transaction = origTx;
+      }
+
+      assert.equal(finRes.status, 200);
+      const finData = (await finRes.json()) as {
+        added_count: number;
+        group: { status: string; total: number; items: { dish_id: string; quantity: number }[] };
+      };
+      assert.equal(finData.group.status, "IMPORTED");
+      assert.equal(finData.added_count, expectedAdded);
+      assert.equal(finData.group.items.length, 12);
+      assert.equal(finData.group.total, expectedTotal);
+      assert.ok(
+        txQueries === 11,
+        `Expected exactly 11 SQL statements in finalize tx (6 + 5 distinct upserts), got ${txQueries}`
+      );
+
+      // Verify exact host cart totals and quantities (including pre-existing D0001 x 2)
+      const cart = (await (
+        await fetch(`${baseUrl}/api/cart`, {
+          headers: { Authorization: `Bearer ${host.token}` },
+        })
+      ).json()) as { items: { dish_id: string; quantity: number; unit_price: number; line_total: number }[]; item_count: number };
+      assert.equal(cart.item_count, 2 + expectedAdded);
+      for (const sd of safeDishes) {
+        const groupQty = entries.filter((e) => e.id === sd.id).reduce((s, e) => s + e.qty, 0);
+        const expectedQty = (sd.id === "D0001" ? 2 : 0) + groupQty;
+        const item = cart.items.find((i) => i.dish_id === sd.id);
+        assert.ok(item, `Missing dish ${sd.id} in host cart`);
+        assert.equal(item.quantity, expectedQty);
+        assert.equal(item.unit_price, sd.price);
+        assert.equal(item.line_total, Math.round(sd.price * expectedQty * 100) / 100);
+      }
+    });
+
+    await test("18. Unavailable dish added before finalization blocks import atomically with no partial cart change", async () => {
+      const host = await mint("veg", ["peanut"]);
+      const db = await getDb();
+
+      const gRes = await fetch(`${baseUrl}/api/group-orders`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${host.token}` },
+        body: JSON.stringify({ title: "Unavailable Dish Rollback" }),
+      });
+      const g = (await gRes.json()) as { code: string };
+      await fetch(`${baseUrl}/api/group-orders/${g.code}/items`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ participant_name: "A", dish_id: "D0001", quantity: 1 }),
+      });
+      await fetch(`${baseUrl}/api/group-orders/${g.code}/items`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ participant_name: "B", dish_id: "D0005", quantity: 1 }),
+      });
+
+      await db.run("UPDATE dishes SET is_available = 0 WHERE id = 'D0005'");
+      try {
+        const failRes = await fetch(`${baseUrl}/api/group-orders/${g.code}/finalize`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${host.token}` },
+        });
+        assert.equal(failRes.status, 400);
+
+        const cart = (await (
+          await fetch(`${baseUrl}/api/cart`, {
+            headers: { Authorization: `Bearer ${host.token}` },
+          })
+        ).json()) as { item_count: number };
+        assert.equal(cart.item_count, 0);
+
+        const statusRow = (await db.queryOne<{ status: string }>(
+          "SELECT status FROM group_orders WHERE code = ?",
+          [g.code]
+        ))!;
+        assert.equal(statusRow.status, "OPEN");
+      } finally {
+        await db.run("UPDATE dishes SET is_available = 1 WHERE id = 'D0005'");
+      }
+    });
+
+    await test("19. Simultaneous addGroupOrderItem and finalize serialize cleanly with zero orphaned items", async () => {
+      const host = await mint("veg", ["peanut"]);
+      const db = await getDb();
+
+      const gRes = await fetch(`${baseUrl}/api/group-orders`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${host.token}` },
+        body: JSON.stringify({ title: "Race Add vs Finalize" }),
+      });
+      const g = (await gRes.json()) as { code: string };
+      await fetch(`${baseUrl}/api/group-orders/${g.code}/items`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ participant_name: "Initial", dish_id: "D0001", quantity: 1 }),
+      });
+
+      const [addRes, finRes] = await Promise.all([
+        fetch(`${baseUrl}/api/group-orders/${g.code}/items`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ participant_name: "LateJoiner", dish_id: "D0005", quantity: 2 }),
+        }),
+        fetch(`${baseUrl}/api/group-orders/${g.code}/finalize`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${host.token}` },
+        }),
+      ]);
+
+      assert.equal(finRes.status, 200);
+      const finData = (await finRes.json()) as { added_count: number; group: { status: string } };
+      assert.equal(finData.group.status, "IMPORTED");
+
+      const dbItems = await db.queryAll<{ participant_name: string; quantity: number }>(
+        "SELECT participant_name, quantity FROM group_order_items WHERE group_code = ?",
+        [g.code]
+      );
+      const cart = (await (
+        await fetch(`${baseUrl}/api/cart`, {
+          headers: { Authorization: `Bearer ${host.token}` },
+        })
+      ).json()) as { item_count: number };
+
+      if (addRes.status === 201) {
+        // Add committed strictly BEFORE finalize: both items must be imported.
+        assert.equal(dbItems.length, 2);
+        assert.equal(finData.added_count, 3);
+        assert.equal(cart.item_count, 3);
+      } else {
+        // Finalize committed first: late add must be rejected (400) with no orphan item.
+        assert.equal(addRes.status, 400);
+        assert.equal(dbItems.length, 1);
+        assert.equal(finData.added_count, 1);
+        assert.equal(cart.item_count, 1);
       }
     });
 

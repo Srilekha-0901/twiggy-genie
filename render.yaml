@@ -18,11 +18,16 @@ services:
       # Set to your deployed frontend origin (comma-separated if multiple), e.g. https://your-app.vercel.app
       - key: FRONTEND_ORIGIN
         sync: false
+      # Required persistent Turso (libSQL) database in production (never commit values)
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
       # Optional live LLM providers (configure in Render Dashboard; never commit values)
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
-        value: gemini-2.5-flash
+        value: gemini-3.5-flash-lite
       - key: GROQ_API_KEY
         sync: false
       - key: GROQ_MODEL

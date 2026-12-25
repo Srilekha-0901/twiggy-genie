@@ -353,10 +353,10 @@ export async function runFallbackAgentTurn(
   let groupOrder: GroupOrderView | null = null;
   let highValueWarned = ctx.highValueWarned;
 
-  const baseResult = (reply: string): AgentTurnOutput => ({
+  const baseResult = async (reply: string): Promise<AgentTurnOutput> => ({
     reply,
     toolTraces: traces,
-    cart: getCart(user),
+    cart: await getCart(user),
     preview,
     order,
     groupOrder,
@@ -378,7 +378,7 @@ export async function runFallbackAgentTurn(
     /\byes,?\s*confirm\b/i.test(lower);
 
   if (isConfirmReply) {
-    const cartNow = getCart(user);
+    const cartNow = await getCart(user);
     if (cartNow.items.length === 0) {
       asksClarifyingQuestion = true;
       return baseResult(
@@ -472,9 +472,9 @@ export async function runFallbackAgentTurn(
 
   if (isClearCart) {
     if (preview?.confirmation_id) {
-      invalidatePreviewConfirmation(user, preview.confirmation_id);
+      await invalidatePreviewConfirmation(user, preview.confirmation_id);
     }
-    const cartNow = getCart(user);
+    const cartNow = await getCart(user);
     if (cartNow.items.length === 0) {
       preview = null;
       highValueWarned = false;
@@ -513,7 +513,7 @@ export async function runFallbackAgentTurn(
   if (isCancelPreviewPhrase || isGenericCancelWithActivePreview) {
     const cancelledConfId = preview?.confirmation_id ?? null;
     if (cancelledConfId) {
-      invalidatePreviewConfirmation(user, cancelledConfId);
+      await invalidatePreviewConfirmation(user, cancelledConfId);
     }
     preview = null;
     highValueWarned = false;
@@ -533,7 +533,7 @@ export async function runFallbackAgentTurn(
     !/\border\b/i.test(lower);
 
   if (isRemoveItem) {
-    const cartNow = getCart(user);
+    const cartNow = await getCart(user);
     if (cartNow.items.length === 0) {
       return baseResult("Your cart is already empty — there's nothing to remove.");
     }
@@ -574,7 +574,7 @@ export async function runFallbackAgentTurn(
     }
 
     if (preview?.confirmation_id) {
-      invalidatePreviewConfirmation(user, preview.confirmation_id);
+      await invalidatePreviewConfirmation(user, preview.confirmation_id);
     }
     const removedNames: string[] = [];
     for (const item of targets) {
@@ -582,7 +582,7 @@ export async function runFallbackAgentTurn(
       removedNames.push(item.dish_name);
     }
 
-    const updatedCart = getCart(user);
+    const updatedCart = await getCart(user);
     preview = null;
     highValueWarned = false;
 
@@ -673,7 +673,7 @@ export async function runFallbackAgentTurn(
 
   // 3. Track order
   if (/\btrack\b|\bstatus\b|\bkahan hai\b|\bwhere is my order\b/i.test(lower)) {
-    const past = listOrders(user);
+    const past = await listOrders(user);
     const targetId = orderIdMatch?.[1]?.toUpperCase() ?? past[0]?.id;
     if (!targetId) {
       asksClarifyingQuestion = true;
@@ -691,7 +691,7 @@ export async function runFallbackAgentTurn(
 
   // 4. Cancel order
   if (/\bcancel\b/i.test(lower)) {
-    const past = listOrders(user).filter((o) => o.status !== "CANCELLED");
+    const past = (await listOrders(user)).filter((o) => o.status !== "CANCELLED");
     const targetId = orderIdMatch?.[1]?.toUpperCase() ?? past[0]?.id;
     if (!targetId) {
       return baseResult("You have no active order to cancel.");
@@ -732,7 +732,7 @@ export async function runFallbackAgentTurn(
 
   // 6. Usual / preference memory
   if (/\busual\b|\blast order\b|\brepeat\b/i.test(lower)) {
-    const usual = getUsualOrderSuggestion(user);
+    const usual = await getUsualOrderSuggestion(user);
     if (!usual) {
       asksClarifyingQuestion = true;
       return baseResult(
@@ -757,7 +757,7 @@ export async function runFallbackAgentTurn(
     /\bmake (?:it|that|them)\s+(two|three|four|five|\d+)\b/i.test(lower);
 
   if (isMakeItQty) {
-    const cart = getCart(user);
+    const cart = await getCart(user);
     if (cart.items.length === 0) {
       asksClarifyingQuestion = true;
       return baseResult(
@@ -786,7 +786,7 @@ export async function runFallbackAgentTurn(
   }
 
   if (/\bswap\b|\breplace\b|\bless spicy\b|\bmore spicy\b|\bchange the\b/i.test(lower)) {
-    const cart = getCart(user);
+    const cart = await getCart(user);
     if (cart.items.length === 0) {
       asksClarifyingQuestion = true;
       return baseResult("Your cart is empty — what dish would you like me to add instead?");
@@ -797,16 +797,18 @@ export async function runFallbackAgentTurn(
       cart.items.find((i) => lower.includes(i.dish_name.toLowerCase().split(" ")[0]!)) ??
       cart.items[cart.items.length - 1]!;
 
-    const alternatives = searchSafeDishes(user, {
-      city: user.city,
-      max_spice_level: wantsLessSpicy
-        ? Math.max(0, targetItem.spice_level - 1)
-        : undefined,
-      min_spice_level: wantsMoreSpicy
-        ? Math.min(5, targetItem.spice_level + 1)
-        : undefined,
-      limit: 5,
-    }).filter((d) => d.id !== targetItem.dish_id);
+    const alternatives = (
+      await searchSafeDishes(user, {
+        city: user.city,
+        max_spice_level: wantsLessSpicy
+          ? Math.max(0, targetItem.spice_level - 1)
+          : undefined,
+        min_spice_level: wantsMoreSpicy
+          ? Math.min(5, targetItem.spice_level + 1)
+          : undefined,
+        limit: 5,
+      })
+    ).filter((d) => d.id !== targetItem.dish_id);
 
     const replacement =
       alternatives.find((d) => d.restaurant_id === targetItem.restaurant_id) ??
@@ -850,7 +852,7 @@ export async function runFallbackAgentTurn(
     (wordCount <= 3 && !hasSpecificIntent)
   ) {
     asksClarifyingQuestion = true;
-    const usual = getUsualOrderSuggestion(user);
+    const usual = await getUsualOrderSuggestion(user);
     const usualHint = usual ? ` Or would you like **${usual.prompt_text.toLowerCase()}**` : "";
     return baseResult(
       hinglish
@@ -1015,7 +1017,7 @@ export async function runFallbackAgentTurn(
       guardrailTriggered = true;
     }
 
-    const existingCart = getCart(user);
+    const existingCart = await getCart(user);
     const cartNote =
       existingCart.items.length > 0
         ? `\n\n_Your existing cart (${existingCart.item_count} item${existingCart.item_count === 1 ? "" : "s"}) was left unchanged._`
@@ -1073,7 +1075,7 @@ export async function runFallbackAgentTurn(
   const dishNameOnly = Boolean(dishKw && !CUISINE_KEYWORDS.has(dishKw));
   const qty = parseQuantity(text) ?? 1;
   const incrementalAdd = isIncrementalAddRequest(lower);
-  const existingCart = getCart(user);
+  const existingCart = await getCart(user);
   const mentionedAllergens = detectMentionedAllergens(text);
   const wantsSpicy = /spicy|teekha|tikha|hot/i.test(lower);
   const wantsLight = /light|mild|healthy|not spicy|kam teekha/i.test(lower);
@@ -1106,7 +1108,7 @@ export async function runFallbackAgentTurn(
 
   // Check if user specifically asked for something unsafe (e.g. prawn curry w/ shellfish allergy, egg fried rice w/ egg allergy)
   if (dishKw) {
-    const unsafeMatches = searchSafeDishes(effectiveUser, {
+    const unsafeMatches = await searchSafeDishes(effectiveUser, {
       city: user.city,
       query: dishKw,
       include_unsafe: true,
@@ -1137,7 +1139,7 @@ export async function runFallbackAgentTurn(
         (blockRes.data as { error?: string }).error ??
         exactRequested.blocked_reasons.join(" ");
 
-      const altPool = searchSafeDishes(effectiveUser, {
+      const altPool = await searchSafeDishes(effectiveUser, {
         city: user.city,
         max_price: maxPrice,
         max_eta_minutes: maxEta,
@@ -1170,7 +1172,7 @@ export async function runFallbackAgentTurn(
   }
 
   // Search safe dishes matching all constraints (fetch up to 50 so cheaper budget-fitting dishes aren't truncated)
-  const candidates = searchSafeDishes(effectiveUser, {
+  const candidates = await searchSafeDishes(effectiveUser, {
     city: user.city,
     cuisine,
     query: dishKw,
@@ -1194,7 +1196,7 @@ export async function runFallbackAgentTurn(
     // Check whether the exact dish exists in this city but is currently unavailable or at a closed restaurant
     let unavailabilityReason = "";
     if (dishKw && dishNameOnly) {
-      const anyMatch = searchSafeDishes(effectiveUser, {
+      const anyMatch = await searchSafeDishes(effectiveUser, {
         city: user.city,
         query: dishKw,
         dish_name_only: true,
@@ -1215,7 +1217,7 @@ export async function runFallbackAgentTurn(
     }
 
     const sameCuisinePool = cuisine
-      ? searchSafeDishes(effectiveUser, {
+      ? await searchSafeDishes(effectiveUser, {
           city: user.city,
           cuisine,
           max_price: maxPrice,
@@ -1230,7 +1232,7 @@ export async function runFallbackAgentTurn(
       .slice(0, 3);
     const broadPool =
       sameCuisineAlts.length === 0
-        ? searchSafeDishes(effectiveUser, {
+        ? await searchSafeDishes(effectiveUser, {
             city: user.city,
             max_price: maxPrice,
             max_eta_minutes: maxEta,
@@ -1290,14 +1292,16 @@ export async function runFallbackAgentTurn(
     // Check if any safe dish fits the explicit budget when ignoring incremental cart items or find cheapest option to explain clearly
     const cheapestCandidate = [...candidates].sort((a, b) => a.price - b.price)[0]!;
     const cheapestBreakdown = calculatePayableBreakdown(baseSubtotal + cheapestCandidate.price * qty);
-    const sameCityBudgetAlts = searchSafeDishes(effectiveUser, {
-      city: user.city,
-      max_price: maxPrice,
-      max_eta_minutes: maxEta,
-      jain_only: wantsJain ? true : undefined,
-      veg_only: wantsVeg && !wantsJain ? true : undefined,
-      limit: 50,
-    })
+    const sameCityBudgetAlts = (
+      await searchSafeDishes(effectiveUser, {
+        city: user.city,
+        max_price: maxPrice,
+        max_eta_minutes: maxEta,
+        jain_only: wantsJain ? true : undefined,
+        veg_only: wantsVeg && !wantsJain ? true : undefined,
+        limit: 50,
+      })
+    )
       .filter((d) =>
         fitsBudget(calculatePayableBreakdown(d.price * qty).total, budgetConstraint)
       )
@@ -1339,7 +1343,7 @@ export async function runFallbackAgentTurn(
   let clearedPrevItems: string[] = [];
   if (existingCart.items.length > 0 && !incrementalAdd) {
     if (preview?.confirmation_id) {
-      invalidatePreviewConfirmation(user, preview.confirmation_id);
+      await invalidatePreviewConfirmation(user, preview.confirmation_id);
     }
     for (const item of existingCart.items) {
       await runTool(user, "remove_from_cart", { dish_id: item.dish_id }, traces, onTrace);

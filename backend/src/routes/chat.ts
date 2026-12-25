@@ -6,6 +6,7 @@ import {
 } from "../agent/genieAgent";
 import { detectActiveProvider } from "../agent/llmProviders";
 import { requireAuth, type AuthenticatedRequest } from "../middleware/auth";
+import { chatRateLimiter } from "../middleware/rateLimit";
 
 const router = Router();
 
@@ -13,20 +14,30 @@ router.get("/chat/provider", (_req, res: Response) => {
   return res.json(detectActiveProvider());
 });
 
-router.get("/chat/history", requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  return res.json({ messages: getChatHistory(req.user!.id) });
+router.get("/chat/history", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    return res.json({ messages: await getChatHistory(req.user!.id) });
+  } catch (err) {
+    console.error(`Load chat history error (${(err as { code?: string })?.code || (err instanceof Error ? err.name : "UnknownError")})`);
+    return res.status(500).json({ error: "Internal server error" });
+  }
 });
 
-router.delete("/chat/history", requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  clearChatHistory(req.user!.id);
-  return res.json({ ok: true });
+router.delete("/chat/history", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    await clearChatHistory(req.user!.id);
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error(`Clear chat history error (${(err as { code?: string })?.code || (err instanceof Error ? err.name : "UnknownError")})`);
+    return res.status(500).json({ error: "Internal server error" });
+  }
 });
 
 /**
  * SSE streaming endpoint for Twiggy Genie chat.
  * Events: tool_call, delta, cart, preview, order, done, error
  */
-router.post("/chat", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+router.post("/chat", chatRateLimiter.middleware, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const message =
     typeof req.body?.message === "string" ? req.body.message.trim() : "";
   if (!message) {
@@ -42,8 +53,8 @@ router.post("/chat", requireAuth, async (req: AuthenticatedRequest, res: Respons
       const output = await runGenieTurn(req.user!, message);
       return res.json(output);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Agent error";
-      return res.status(500).json({ error: msg });
+      console.error(`Chat turn error (${(err as { code?: string })?.code || (err instanceof Error ? err.name : "UnknownError")})`);
+      return res.status(500).json({ error: "Internal server error" });
     }
   }
 
@@ -77,8 +88,9 @@ router.post("/chat", requireAuth, async (req: AuthenticatedRequest, res: Respons
       groupOrder: output.groupOrder ?? null,
     });
   } catch (err) {
+    console.error(`Chat stream error (${(err as { code?: string })?.code || (err instanceof Error ? err.name : "UnknownError")})`);
     emit("error", {
-      error: err instanceof Error ? err.message : "Genie encountered an error",
+      error: "Genie encountered an internal error",
     });
   } finally {
     if (!res.writableEnded) res.end();

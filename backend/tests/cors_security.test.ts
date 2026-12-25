@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { CONFIG } from "../src/config";
-import { getDb } from "../src/db";
+import { getDb, resetDbForTests } from "../src/db";
 import { createApp, parseAllowedOrigins } from "../src/server";
 import { getOrCreateDemoUser } from "../src/services/authService";
 import { createGroupOrder } from "../src/services/groupOrderService";
@@ -33,24 +36,45 @@ async function withServer(
 ) {
   const prevIsProd = CONFIG.IS_PROD;
   const prevOrigin = CONFIG.FRONTEND_ORIGIN;
-  CONFIG.IS_PROD = envOverrides.isProd;
-  CONFIG.FRONTEND_ORIGIN = envOverrides.frontendOrigin;
-
-  const app = createApp();
-  const server = http.createServer(app);
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
+  let server: http.Server | null = null;
   try {
+    CONFIG.IS_PROD = envOverrides.isProd;
+    CONFIG.FRONTEND_ORIGIN = envOverrides.frontendOrigin;
+
+    const app = await createApp();
+    server = http.createServer(app);
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
     await fn(`http://127.0.0.1:${port}`);
   } finally {
     CONFIG.IS_PROD = prevIsProd;
     CONFIG.FRONTEND_ORIGIN = prevOrigin;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
   }
 }
 
 async function main() {
+  const prevIsProd = CONFIG.IS_PROD;
+  const prevOrigin = CONFIG.FRONTEND_ORIGIN;
+  const prevDbPath = CONFIG.DB_PATH;
+  const prevTursoUrl = CONFIG.TURSO_DATABASE_URL;
+  const prevTursoToken = CONFIG.TURSO_AUTH_TOKEN;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "twiggy-cors-"));
+  const tmpDb = path.join(tmpDir, "cors_test.db");
+
   console.log("\nRunning CORS & share_url security regression tests...\n");
+
+  try {
+    // Initialize an isolated temporary SQLite DB in development mode before toggling
+    // CONFIG.IS_PROD = true for CORS tests 11-13 (keeps Issue #2 prod validation intact).
+    CONFIG.IS_PROD = false;
+    CONFIG.DB_PATH = tmpDb;
+    CONFIG.TURSO_DATABASE_URL = "";
+    CONFIG.TURSO_AUTH_TOKEN = "";
+    resetDbForTests();
+    await getDb();
 
   await check("1. Empty origin fails closed in prod and allows dev wildcard", () => {
     assert.deepEqual(parseAllowedOrigins("", true), []);
@@ -217,7 +241,7 @@ async function main() {
       const { user } = await getOrCreateDemoUser();
 
       CONFIG.FRONTEND_ORIGIN = "https://twiggy.vercel.app///";
-      const validGroup = createGroupOrder(user, { title: "Valid Share URL" });
+      const validGroup = await createGroupOrder(user, { title: "Valid Share URL" });
       assert.equal(
         validGroup.share_url,
         `https://twiggy.vercel.app${validGroup.share_path}`
@@ -225,7 +249,7 @@ async function main() {
 
       for (const bad of ["", "*", "invalid", "javascript:alert(1)", "https://*.vercel.app"]) {
         CONFIG.FRONTEND_ORIGIN = bad;
-        const badGroup = createGroupOrder(user, { title: `Bad ${bad}` });
+        const badGroup = await createGroupOrder(user, { title: `Bad ${bad}` });
         assert.equal(
           badGroup.share_url,
           undefined,
@@ -234,7 +258,7 @@ async function main() {
       }
 
       CONFIG.FRONTEND_ORIGIN = "*, https://*.vercel.app, https://primary.vercel.app/";
-      const mixedGroup = createGroupOrder(user, { title: "Mixed Share URL" });
+      const mixedGroup = await createGroupOrder(user, { title: "Mixed Share URL" });
       assert.equal(
         mixedGroup.share_url,
         `https://primary.vercel.app${mixedGroup.share_path}`
@@ -245,10 +269,18 @@ async function main() {
   });
 
   console.log(`\nSummary: ${passed}/${passed + failed} PASSED, ${failed} FAILED`);
-  try {
-    getDb().close();
-  } catch {
-    // ignore
+  } finally {
+    resetDbForTests();
+    CONFIG.IS_PROD = prevIsProd;
+    CONFIG.FRONTEND_ORIGIN = prevOrigin;
+    CONFIG.DB_PATH = prevDbPath;
+    CONFIG.TURSO_DATABASE_URL = prevTursoUrl;
+    CONFIG.TURSO_AUTH_TOKEN = prevTursoToken;
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore transient Windows cleanup locks
+    }
   }
   if (failed > 0) process.exit(1);
 }

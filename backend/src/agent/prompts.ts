@@ -1,8 +1,8 @@
 import type { UserProfile } from "../types";
 import { getUsualOrderSuggestion } from "../services/preferenceService";
 
-export function buildGenieSystemPrompt(user: UserProfile): string {
-  const usual = getUsualOrderSuggestion(user);
+export async function buildGenieSystemPrompt(user: UserProfile): Promise<string> {
+  const usual = await getUsualOrderSuggestion(user);
   const usualLine = usual
     ? `- Past order memory: User frequently orders from ${usual.restaurant_name} (${usual.top_dishes.map((d) => d.dish_name).join(", ")}). You may gently mention "${usual.prompt_text}" when relevant.`
     : `- Past order memory: No previous orders yet.`;

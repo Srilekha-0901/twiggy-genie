@@ -56,13 +56,12 @@ const MUTATING_TOOLS = new Set([
   "cancel_order",
 ]);
 
-export function getChatHistory(userId: string): StoredChatMessage[] {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      "SELECT * FROM chat_messages WHERE user_id = ? ORDER BY created_at ASC LIMIT 80"
-    )
-    .all(userId) as unknown as ChatRow[];
+export async function getChatHistory(userId: string): Promise<StoredChatMessage[]> {
+  const db = await getDb();
+  const rows = await db.queryAll<ChatRow>(
+    "SELECT * FROM chat_messages WHERE user_id = ? ORDER BY created_at ASC LIMIT 80",
+    [userId]
+  );
 
   return rows.map((r) => ({
     id: r.id,
@@ -78,32 +77,33 @@ export function getChatHistory(userId: string): StoredChatMessage[] {
   }));
 }
 
-export function clearChatHistory(userId: string): void {
-  const db = getDb();
-  db.prepare("DELETE FROM chat_messages WHERE user_id = ?").run(userId);
+export async function clearChatHistory(userId: string): Promise<void> {
+  const db = await getDb();
+  await db.run("DELETE FROM chat_messages WHERE user_id = ?", [userId]);
 }
 
-function saveMessage(
+async function saveMessage(
   userId: string,
   role: "user" | "assistant",
   content: string,
   toolCalls: ToolTraceEvent[] = [],
   metadata?: Record<string, unknown>
-): StoredChatMessage {
+): Promise<StoredChatMessage> {
   const id = `msg_${randomUUID().slice(0, 12)}`;
   const createdAt = new Date().toISOString();
-  const db = getDb();
-  db.prepare(`
-    INSERT INTO chat_messages (id, user_id, role, content, tool_calls_json, metadata_json, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    userId,
-    role,
-    content,
-    toolCalls.length > 0 ? JSON.stringify(toolCalls) : null,
-    metadata ? JSON.stringify(metadata) : null,
-    createdAt
+  const db = await getDb();
+  await db.run(
+    `INSERT INTO chat_messages (id, user_id, role, content, tool_calls_json, metadata_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      userId,
+      role,
+      content,
+      toolCalls.length > 0 ? JSON.stringify(toolCalls) : null,
+      metadata ? JSON.stringify(metadata) : null,
+      createdAt,
+    ]
   );
   return {
     id,
@@ -124,12 +124,12 @@ export interface AgentStreamCallbacks {
   onPreview?: (preview: OrderPreview | null) => void;
 }
 
-export function buildLlmMessagesWithContext(
+export async function buildLlmMessagesWithContext(
   user: UserProfile,
   history: StoredChatMessage[],
   userMessage: string,
   ctx: { lastPreview: OrderPreview | null; highValueWarned: boolean }
-): LlmMessage[] {
+): Promise<LlmMessage[]> {
   const previewContextNote = ctx.lastPreview
     ? [
         "",
@@ -148,7 +148,7 @@ export function buildLlmMessagesWithContext(
   const messages: LlmMessage[] = [
     {
       role: "system",
-      content: `${buildGenieSystemPrompt(user)}${previewContextNote}`,
+      content: `${await buildGenieSystemPrompt(user)}${previewContextNote}`,
     },
   ];
 
@@ -215,12 +215,12 @@ export async function runGenieTurn(
     forceProviderMode?: "llm" | "fallback";
   } = { persist: true }
 ): Promise<AgentTurnOutput> {
-  const history = getChatHistory(user.id);
+  const history = await getChatHistory(user.id);
   const lastAssistantMeta = [...history]
     .reverse()
     .find((m) => m.role === "assistant")?.metadata;
 
-  const cartAtStart = getCart(user);
+  const cartAtStart = await getCart(user);
   const ctx = {
     lastPreview: cartAtStart.items.length > 0 ? lastAssistantMeta?.preview ?? null : null,
     highValueWarned:
@@ -228,7 +228,7 @@ export async function runGenieTurn(
   };
 
   if (options.persist !== false) {
-    saveMessage(user.id, "user", userMessage);
+    await saveMessage(user.id, "user", userMessage);
   }
 
   const active = detectActiveProvider();
@@ -275,7 +275,7 @@ export async function runGenieTurn(
       // CRITICAL: Only restart with deterministic fallback if ZERO mutating tools succeeded!
       // Otherwise we would risk duplicate add_to_cart / order mutations.
       if (loopState.mutated) {
-        const cartNow = getCart(user);
+        const cartNow = await getCart(user);
         const recoveryReply = formatCartRecoveryReply(
           user,
           cartNow,
@@ -326,7 +326,7 @@ export async function runGenieTurn(
   }
 
   if (options.persist !== false) {
-    saveMessage(user.id, "assistant", output.reply, output.toolTraces, {
+    await saveMessage(user.id, "assistant", output.reply, output.toolTraces, {
       preview: output.preview,
       order: output.order,
       groupOrder: output.groupOrder ?? null,
@@ -363,7 +363,7 @@ async function runLlmToolLoop(
   state: LoopMutableState,
   llmCaller: typeof callActiveLlm
 ): Promise<AgentTurnOutput> {
-  const messages = buildLlmMessagesWithContext(user, history, userMessage, ctx);
+  const messages = await buildLlmMessagesWithContext(user, history, userMessage, ctx);
   let finalReply = "";
 
   const MAX_STEPS = 6;
@@ -435,7 +435,7 @@ async function runLlmToolLoop(
   return {
     reply: finalReply || "I've updated your request. What would you like to do next?",
     toolTraces: state.traces,
-    cart: getCart(user),
+    cart: await getCart(user),
     preview: state.preview,
     order: state.order,
     groupOrder: state.groupOrder,

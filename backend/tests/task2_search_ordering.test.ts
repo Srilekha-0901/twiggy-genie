@@ -15,12 +15,12 @@ interface TestResult {
 const CITIES = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Pune", "Chennai"];
 
 async function run() {
-  const app = createApp();
+  const app = await createApp();
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as { port: number };
   const baseUrl = `http://127.0.0.1:${port}`;
-  const db = getDb();
+  const db = await getDb();
   const results: TestResult[] = [];
 
   async function runCase(name: string, fn: () => Promise<string>) {
@@ -154,7 +154,9 @@ async function run() {
 
     // 6. Closed restaurant & unavailable dish rejected
     await runCase("6. Closed restaurant (R013) & unavailable dish (is_available=0) rejected", async () => {
-      const cDish = db.prepare("SELECT id FROM dishes WHERE restaurant_id='R013' LIMIT 1").get() as { id: string };
+      const cDish = (await db.queryOne<{ id: string }>(
+        "SELECT id FROM dishes WHERE restaurant_id='R013' LIMIT 1"
+      ))!;
       const cResp = await fetch(`${baseUrl}/api/cart/items`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeader },
@@ -163,7 +165,7 @@ async function run() {
       assert.equal(cResp.status, 400);
       assert.equal(((await cResp.json()) as { code: string }).code, "RESTAURANT_CLOSED");
 
-      db.prepare("UPDATE dishes SET is_available=0 WHERE id='D0005'").run();
+      await db.run("UPDATE dishes SET is_available=0 WHERE id='D0005'");
       try {
         const availMenu = (await (
           await fetch(`${baseUrl}/api/restaurants/R001/menu?available_only=true`, { headers: authHeader })
@@ -178,7 +180,7 @@ async function run() {
         assert.equal(uResp.status, 400);
         assert.equal(((await uResp.json()) as { code: string }).code, "DISH_UNAVAILABLE");
       } finally {
-        db.prepare("UPDATE dishes SET is_available=1 WHERE id='D0005'").run();
+        await db.run("UPDATE dishes SET is_available=1 WHERE id='D0005'");
       }
       return `R013=400(RESTAURANT_CLOSED), D0005=400(DISH_UNAVAILABLE) & excluded by available_only`;
     });
@@ -255,9 +257,12 @@ async function run() {
       };
       assert.equal(hist.orders.length, 2);
 
-      const dbCount = (
-        db.prepare("SELECT COUNT(*) AS c FROM orders WHERE user_id = ?").get(userId) as { c: number }
-      ).c;
+      const dbCount = Number(
+        (await db.queryOne<{ c: number }>(
+          "SELECT COUNT(*) AS c FROM orders WHERE user_id = ?",
+          [userId]
+        ))?.c ?? 0
+      );
       assert.equal(dbCount, 2);
 
       return `cart=₹${cart.total}, orders=[${ord1.id}, ${ord2.id}], DB=${dbCount}, MCP tracked=${trk2.status}`;

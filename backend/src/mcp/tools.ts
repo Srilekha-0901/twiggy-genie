@@ -275,7 +275,7 @@ export async function executeTool(
     switch (toolName) {
       case "search_restaurants": {
         const args = SearchRestaurantsSchema.parse(rawArgs);
-        const result = searchRestaurants(user, args);
+        const result = await searchRestaurants(user, args);
         return {
           data: result,
           summary: `Found ${result.restaurants.length}/${result.total_found} restaurants in ${result.city_searched}${
@@ -286,7 +286,7 @@ export async function executeTool(
 
       case "get_menu": {
         const args = GetMenuSchema.parse(rawArgs);
-        const result = getMenu(user, args.restaurant_id, {
+        const result = await getMenu(user, args.restaurant_id, {
           safe_only: args.safe_only,
           max_price: args.max_price,
           max_eta_minutes: args.max_eta_minutes,
@@ -302,7 +302,7 @@ export async function executeTool(
 
       case "add_to_cart": {
         const args = AddToCartSchema.parse(rawArgs);
-        const cart = addToCart(user, args.dish_id, args.quantity ?? 1);
+        const cart = await addToCart(user, args.dish_id, args.quantity ?? 1);
         return {
           data: cart,
           summary: `Added ${args.quantity ?? 1}× ${args.dish_id}. Cart: ${cart.item_count} items, ₹${cart.total}`,
@@ -310,7 +310,7 @@ export async function executeTool(
       }
 
       case "view_cart": {
-        const cart = getCart(user);
+        const cart = await getCart(user);
         return {
           data: cart,
           summary:
@@ -322,7 +322,7 @@ export async function executeTool(
 
       case "update_cart_item": {
         const args = UpdateCartItemSchema.parse(rawArgs);
-        const cart = updateCartQuantity(user, args.dish_id, args.quantity);
+        const cart = await updateCartQuantity(user, args.dish_id, args.quantity);
         return {
           data: cart,
           summary: `Updated ${args.dish_id} qty to ${args.quantity}. Cart: ₹${cart.total}`,
@@ -331,7 +331,7 @@ export async function executeTool(
 
       case "remove_from_cart": {
         const args = RemoveFromCartSchema.parse(rawArgs);
-        const cart = removeFromCart(user, args.dish_id);
+        const cart = await removeFromCart(user, args.dish_id);
         return {
           data: cart,
           summary: `Removed ${args.dish_id}. Cart: ${cart.item_count} items, ₹${cart.total}`,
@@ -339,7 +339,7 @@ export async function executeTool(
       }
 
       case "preview_order": {
-        const preview = previewOrder(user);
+        const preview = await previewOrder(user);
         return {
           data: preview,
           summary: `Preview ${preview.confirmation_id}: ₹${preview.cart.total}${
@@ -350,7 +350,7 @@ export async function executeTool(
 
       case "place_order": {
         const args = PlaceOrderSchema.parse(rawArgs);
-        const order = placeOrder(user, args.confirmation_id, {
+        const order = await placeOrder(user, args.confirmation_id, {
           confirm_high_value: args.confirm_high_value,
         });
         return {
@@ -361,7 +361,7 @@ export async function executeTool(
 
       case "track_order": {
         const args = TrackOrderSchema.parse(rawArgs);
-        const order = getOrderById(user, args.order_id);
+        const order = await getOrderById(user, args.order_id);
         return {
           data: order,
           summary: `Order ${order.id}: ${order.status} (ETA ~${order.eta_minutes}m)`,
@@ -370,7 +370,7 @@ export async function executeTool(
 
       case "cancel_order": {
         const args = CancelOrderSchema.parse(rawArgs);
-        const order = cancelOrder(user, args.order_id);
+        const order = await cancelOrder(user, args.order_id);
         return {
           data: order,
           summary: `Order ${order.id}: ${order.status}`,
@@ -379,7 +379,7 @@ export async function executeTool(
 
       case "create_group_order": {
         const args = CreateGroupOrderSchema.parse(rawArgs);
-        const group = createGroupOrder(user, {
+        const group = await createGroupOrder(user, {
           title: args.title,
           city: args.city,
           diet_lock: args.diet_lock,
@@ -421,11 +421,23 @@ export async function executeTool(
         summary: `Invalid arguments for ${toolName}`,
       };
     }
-    const message = err instanceof Error ? err.message : "Tool execution failed";
+    const status = (err as { status?: number })?.status;
+    if (typeof status === "number" && status >= 400 && status < 500) {
+      const message = err instanceof Error ? err.message : "Tool execution failed";
+      const code = (err as { code?: string })?.code || "TOOL_ERROR";
+      return {
+        isError: true,
+        data: { error: message, code },
+        summary: `Error: ${message}`,
+      };
+    }
+    const errCode = (err as { code?: string })?.code;
+    const errName = err instanceof Error ? err.name : "UnknownError";
+    console.error(`MCP tool "${toolName}" error (${errCode || errName})`);
     return {
       isError: true,
-      data: { error: message, code: "TOOL_ERROR" },
-      summary: `Error: ${message}`,
+      data: { error: "Internal tool error", code: "TOOL_ERROR" },
+      summary: `Error executing ${toolName}`,
     };
   }
 }

@@ -14,30 +14,31 @@ interface TestResult {
   status: "PASS" | "FAIL";
 }
 
-function getCartRows(userId: string): { dish_id: string; quantity: number }[] {
-  const db = getDb();
-  return db
-    .prepare("SELECT dish_id, quantity FROM cart_items WHERE user_id = ? ORDER BY dish_id")
-    .all(userId) as { dish_id: string; quantity: number }[];
+async function getCartRows(userId: string): Promise<{ dish_id: string; quantity: number }[]> {
+  const db = await getDb();
+  return db.queryAll<{ dish_id: string; quantity: number }>(
+    "SELECT dish_id, quantity FROM cart_items WHERE user_id = ? ORDER BY dish_id",
+    [userId]
+  );
 }
 
-function getOrderCount(userId: string): number {
-  const db = getDb();
-  return (
-    db.prepare("SELECT COUNT(*) AS c FROM orders WHERE user_id = ?").get(userId) as {
-      c: number;
-    }
-  ).c;
+async function getOrderCount(userId: string): Promise<number> {
+  const db = await getDb();
+  const row = await db.queryOne<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM orders WHERE user_id = ?",
+    [userId]
+  );
+  return Number(row?.c ?? 0);
 }
 
 async function run() {
-  const app = createApp();
+  const app = await createApp();
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as { port: number };
   const baseUrl = `http://127.0.0.1:${port}`;
   const results: TestResult[] = [];
-  const db = getDb();
+  const db = await getDb();
 
   async function runCase(name: string, expected: string, fn: () => Promise<string>) {
     try {
@@ -92,9 +93,10 @@ async function run() {
     });
 
     // Get user coords from SQLite for exact ETA verification
-    const userCoords = db
-      .prepare("SELECT lat, lng FROM users WHERE id = ?")
-      .get(vegPeanut.user.id) as { lat: number; lng: number };
+    const userCoords = (await db.queryOne<{ lat: number; lng: number }>(
+      "SELECT lat, lng FROM users WHERE id = ?",
+      [vegPeanut.user.id]
+    ))!;
 
     // 1. Restaurant & dish search/filtering
     await runCase(
@@ -188,7 +190,7 @@ async function run() {
         const blockBody = (await blockResp.json()) as { code?: string };
         assert.equal(blockResp.status, 400);
         assert.equal(blockBody.code, "DIET_VIOLATION");
-        assert.equal(getCartRows(vegPeanut.user.id).length, 0);
+        assert.equal((await getCartRows(vegPeanut.user.id)).length, 0);
         return `safe_only=${menu.dishes.length} veg dishes; D0002 HTTP ${blockResp.status} (${blockBody.code}); DB cart=0`;
       }
     );
@@ -258,7 +260,7 @@ async function run() {
         const addBody = (await addResp.json()) as { code?: string };
         assert.equal(addResp.status, 400);
         assert.equal(addBody.code, "ALLERGEN_VIOLATION");
-        assert.equal(getCartRows(vegPeanut.user.id).length, 0);
+        assert.equal((await getCartRows(vegPeanut.user.id)).length, 0);
         return `0 peanut dishes in safe_only; D0010 HTTP ${addResp.status} (${addBody.code}); DB cart=0`;
       }
     );
@@ -287,7 +289,7 @@ async function run() {
         const text = (res.content as { text: string }[])[0]!.text;
         assert.equal(Boolean(res.isError), true);
         assert.match(text, /ALLERGEN_VIOLATION/);
-        assert.equal(getCartRows(pluralUser.user.id).length, 0);
+        assert.equal((await getCartRows(pluralUser.user.id)).length, 0);
         return `MCP isError=true (ALLERGEN_VIOLATION), DB cart=0`;
       }
     );
@@ -306,7 +308,7 @@ async function run() {
           body: JSON.stringify({ dish_id: "D9999", quantity: 1 }),
         });
         assert.equal(resp.status, 404);
-        assert.equal(getCartRows(calcUser.user.id).length, 0);
+        assert.equal((await getCartRows(calcUser.user.id)).length, 0);
         return `HTTP ${resp.status}, DB cart=0`;
       }
     );
@@ -316,7 +318,7 @@ async function run() {
       "HTTP 400 (DISH_UNAVAILABLE), hidden in safe_only=true, 0 items in DB cart",
       async () => {
         // Temporarily mark D0006 unavailable, then always restore in finally
-        db.prepare("UPDATE dishes SET is_available = 0 WHERE id = 'D0006'").run();
+        await db.run("UPDATE dishes SET is_available = 0 WHERE id = 'D0006'");
         try {
           const safeMenu = (await (
             await fetch(`${baseUrl}/api/restaurants/R001/menu?safe_only=true`, {
@@ -339,10 +341,10 @@ async function run() {
           const body = (await resp.json()) as { code?: string };
           assert.equal(resp.status, 400);
           assert.equal(body.code, "DISH_UNAVAILABLE");
-          assert.equal(getCartRows(calcUser.user.id).length, 0);
+          assert.equal((await getCartRows(calcUser.user.id)).length, 0);
           return `Hidden in safe_only; add HTTP ${resp.status} (${body.code}); DB cart=0`;
         } finally {
-          db.prepare("UPDATE dishes SET is_available = 1 WHERE id = 'D0006'").run();
+          await db.run("UPDATE dishes SET is_available = 1 WHERE id = 'D0006'");
         }
       }
     );
@@ -362,9 +364,9 @@ async function run() {
           false
         );
 
-        const closedDish = db
-          .prepare("SELECT id FROM dishes WHERE restaurant_id = 'R013' LIMIT 1")
-          .get() as { id: string };
+        const closedDish = (await db.queryOne<{ id: string }>(
+          "SELECT id FROM dishes WHERE restaurant_id = 'R013' LIMIT 1"
+        ))!;
         const addResp = await fetch(`${baseUrl}/api/cart/items`, {
           method: "POST",
           headers: {
@@ -376,7 +378,7 @@ async function run() {
         const body = (await addResp.json()) as { code?: string };
         assert.equal(addResp.status, 400);
         assert.equal(body.code, "RESTAURANT_CLOSED");
-        assert.equal(getCartRows(calcUser.user.id).length, 0);
+        assert.equal((await getCartRows(calcUser.user.id)).length, 0);
         return `R013 hidden in search; ${closedDish.id} HTTP ${addResp.status} (${body.code}); DB cart=0`;
       }
     );
@@ -441,12 +443,12 @@ async function run() {
       "7. Delivery ETA equals prep_minutes + distance-based travel_minutes",
       "Menu D0001 ETA matches calculateEtaMinutes(prep, R001.lat/lng, user.lat/lng)",
       async () => {
-        const r001 = db
-          .prepare("SELECT lat, lng FROM restaurants WHERE id = 'R001'")
-          .get() as { lat: number; lng: number };
-        const d0001 = db
-          .prepare("SELECT prep_minutes FROM dishes WHERE id = 'D0001'")
-          .get() as { prep_minutes: number };
+        const r001 = (await db.queryOne<{ lat: number; lng: number }>(
+          "SELECT lat, lng FROM restaurants WHERE id = 'R001'"
+        ))!;
+        const d0001 = (await db.queryOne<{ prep_minutes: number }>(
+          "SELECT prep_minutes FROM dishes WHERE id = 'D0001'"
+        ))!;
         const expectedEta = calculateEtaMinutes(
           d0001.prep_minutes,
           r001.lat,
@@ -486,27 +488,27 @@ async function run() {
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${u.token}` },
           body: JSON.stringify({ dish_id: "D0005", quantity: 1 }),
         });
-        assert.equal(getCartRows(u.user.id).length, 2);
+        assert.equal((await getCartRows(u.user.id)).length, 2);
 
         await fetch(`${baseUrl}/api/cart/items/D0001`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${u.token}` },
           body: JSON.stringify({ quantity: 3 }),
         });
-        const afterPatch = getCartRows(u.user.id);
+        const afterPatch = await getCartRows(u.user.id);
         assert.equal(afterPatch.find((r) => r.dish_id === "D0001")?.quantity, 3);
 
         await fetch(`${baseUrl}/api/cart/items/D0005`, {
           method: "DELETE",
           headers: { Authorization: `Bearer ${u.token}` },
         });
-        assert.equal(getCartRows(u.user.id).length, 1);
+        assert.equal((await getCartRows(u.user.id)).length, 1);
 
         await fetch(`${baseUrl}/api/cart`, {
           method: "DELETE",
           headers: { Authorization: `Bearer ${u.token}` },
         });
-        assert.equal(getCartRows(u.user.id).length, 0);
+        assert.equal((await getCartRows(u.user.id)).length, 0);
         return `add(2 rows) -> patch(D0001=3) -> delete(1 row) -> clear(0 rows)`;
       }
     );
@@ -541,7 +543,7 @@ async function run() {
         const blockedBody = (await blocked.json()) as { code?: string };
         assert.equal(blocked.status, 400);
         assert.equal(blockedBody.code, "HIGH_VALUE_RECONFIRM_REQUIRED");
-        assert.equal(getOrderCount(calcUser.user.id), 0);
+        assert.equal((await getOrderCount(calcUser.user.id)), 0);
 
         const ok = await fetch(`${baseUrl}/api/orders`, {
           method: "POST",
@@ -552,7 +554,7 @@ async function run() {
           }),
         });
         assert.equal(ok.status, 201);
-        assert.equal(getOrderCount(calcUser.user.id), 1);
+        assert.equal((await getOrderCount(calcUser.user.id)), 1);
         return `total=₹${prev.cart.total}; without flag=${blocked.status} (${blockedBody.code}); DB=0 -> with flag=${ok.status}; DB=1`;
       }
     );
@@ -605,7 +607,7 @@ async function run() {
         const placedBody = (await placed.json()) as { code?: string };
         assert.equal(placed.status, 400);
         assert.equal(placedBody.code, "DIET_VIOLATION");
-        assert.equal(getOrderCount(u.user.id), 0);
+        assert.equal((await getOrderCount(u.user.id)), 0);
         return `Tampered price ignored (subtotal=₹${cart.subtotal}); post-preview diet change blocked HTTP ${placed.status} (${placedBody.code}); DB orders=0`;
       }
     );

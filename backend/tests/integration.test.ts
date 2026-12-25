@@ -6,7 +6,7 @@ import { createApp } from "../src/server";
 import { stopAllOrderSimulations } from "../src/services/orderService";
 
 async function runTests() {
-  const app = createApp();
+  const app = await createApp();
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as { port: number };

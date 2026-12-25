@@ -1,4 +1,4 @@
-import { getDb } from "../db";
+import { getDb, type DbExecutor } from "../db";
 import type {
   Dish,
   DishView,
@@ -46,12 +46,12 @@ export function rowToRestaurant(r: RestaurantRow): Restaurant {
     city: r.city,
     cuisine: r.cuisine,
     description: r.description,
-    lat: r.lat,
-    lng: r.lng,
-    rating: r.rating,
+    lat: Number(r.lat),
+    lng: Number(r.lng),
+    rating: Number(r.rating),
     open_hours: r.open_hours,
     is_open: Boolean(r.is_open),
-    price_band: r.price_band,
+    price_band: Number(r.price_band),
   };
 }
 
@@ -62,11 +62,11 @@ export function rowToDish(d: DishRow): Dish {
     name: d.name,
     veg_type: d.veg_type as Dish["veg_type"],
     jain_friendly: Boolean(d.jain_friendly),
-    spice_level: d.spice_level,
+    spice_level: Number(d.spice_level),
     allergens: JSON.parse(d.allergens_json || "[]") as string[],
-    price: d.price,
-    prep_minutes: d.prep_minutes,
-    rating: d.rating,
+    price: Number(d.price),
+    prep_minutes: Number(d.prep_minutes),
+    rating: Number(d.rating),
     is_available: d.is_available === undefined ? true : Boolean(d.is_available),
   };
 }
@@ -86,26 +86,42 @@ export interface SearchRestaurantsParams {
   limit?: number;
 }
 
-export function searchRestaurants(
+export async function searchRestaurants(
   user: UserProfile,
   params: SearchRestaurantsParams = {}
-): {
+): Promise<{
   restaurants: RestaurantView[];
   total_found: number;
   city_searched: string;
   note?: string;
-} {
-  const db = getDb();
+}> {
+  const db = await getDb();
   const city = params.city ? normalizeCity(params.city) ?? params.city : user.city;
-  const rows = db
-    .prepare("SELECT * FROM restaurants WHERE LOWER(city) = LOWER(?)")
-    .all(city) as unknown as RestaurantRow[];
+  const rows = await db.queryAll<RestaurantRow>(
+    "SELECT * FROM restaurants WHERE LOWER(city) = LOWER(?)",
+    [city]
+  );
+
+  // Batch-load all dishes for matched city in a single query (major speedup for remote Turso)
+  const allDishRows = await db.queryAll<DishRow>(
+    `SELECT d.*
+     FROM dishes d
+     JOIN restaurants r ON r.id = d.restaurant_id
+     WHERE LOWER(r.city) = LOWER(?)`,
+    [city]
+  );
+  const dishesByRest = new Map<string, Dish[]>();
+  for (const dr of allDishRows) {
+    const d = rowToDish(dr);
+    const list = dishesByRest.get(d.restaurant_id);
+    if (list) list.push(d);
+    else dishesByRest.set(d.restaurant_id, [d]);
+  }
 
   const limit = Math.max(1, Math.min(params.limit ?? 15, 50));
   const queryLower = params.query?.trim().toLowerCase() ?? "";
   const cuisineLower = params.cuisine?.trim().toLowerCase() ?? "";
 
-  const stmtDishes = db.prepare("SELECT * FROM dishes WHERE restaurant_id = ?");
   const results: RestaurantView[] = [];
 
   for (const rRow of rows) {
@@ -114,8 +130,7 @@ export function searchRestaurants(
     if (cuisineLower && !r.cuisine.toLowerCase().includes(cuisineLower)) continue;
     if (params.min_rating !== undefined && r.rating < params.min_rating) continue;
 
-    const dishRows = stmtDishes.all(r.id) as unknown as DishRow[];
-    const dishes = dishRows.map(rowToDish);
+    const dishes = dishesByRest.get(r.id) ?? [];
 
     const matchName =
       !queryLower ||
@@ -251,30 +266,37 @@ export function searchRestaurants(
   };
 }
 
-export function getRestaurantById(id: string): Restaurant | null {
-  const db = getDb();
-  const row = db
-    .prepare("SELECT * FROM restaurants WHERE UPPER(id) = UPPER(?)")
-    .get(id) as unknown as RestaurantRow | undefined;
+export async function getRestaurantById(
+  id: string,
+  exec?: DbExecutor
+): Promise<Restaurant | null> {
+  const db = exec ?? (await getDb());
+  const row = await db.queryOne<RestaurantRow>(
+    "SELECT * FROM restaurants WHERE UPPER(id) = UPPER(?)",
+    [id]
+  );
   return row ? rowToRestaurant(row) : null;
 }
 
-export function getDishWithRestaurant(
-  dishId: string
-): { dish: Dish; restaurant: Restaurant } | null {
-  const db = getDb();
-  const dRow = db
-    .prepare("SELECT * FROM dishes WHERE UPPER(id) = UPPER(?)")
-    .get(dishId) as unknown as DishRow | undefined;
+export async function getDishWithRestaurant(
+  dishId: string,
+  exec?: DbExecutor
+): Promise<{ dish: Dish; restaurant: Restaurant } | null> {
+  const db = exec ?? (await getDb());
+  const dRow = await db.queryOne<DishRow>(
+    "SELECT * FROM dishes WHERE UPPER(id) = UPPER(?)",
+    [dishId]
+  );
   if (!dRow) return null;
-  const rRow = db
-    .prepare("SELECT * FROM restaurants WHERE id = ?")
-    .get(dRow.restaurant_id) as unknown as RestaurantRow | undefined;
+  const rRow = await db.queryOne<RestaurantRow>(
+    "SELECT * FROM restaurants WHERE id = ?",
+    [dRow.restaurant_id]
+  );
   if (!rRow) return null;
   return { dish: rowToDish(dRow), restaurant: rowToRestaurant(rRow) };
 }
 
-export function getMenu(
+export async function getMenu(
   user: UserProfile,
   restaurantId: string,
   options: {
@@ -288,23 +310,24 @@ export function getMenu(
     max_spice_level?: number;
     query?: string;
   } = {}
-): {
+): Promise<{
   restaurant: RestaurantView;
   dishes: DishView[];
   blocked_count: number;
   untrusted_data_warning?: string;
-} {
-  const restaurant = getRestaurantById(restaurantId);
+}> {
+  const restaurant = await getRestaurantById(restaurantId);
   if (!restaurant) {
     throw Object.assign(new Error(`Restaurant "${restaurantId}" not found`), {
       status: 404,
     });
   }
 
-  const db = getDb();
-  const dishRows = db
-    .prepare("SELECT * FROM dishes WHERE restaurant_id = ? ORDER BY rating DESC, price ASC")
-    .all(restaurant.id) as unknown as DishRow[];
+  const db = await getDb();
+  const dishRows = await db.queryAll<DishRow>(
+    "SELECT * FROM dishes WHERE restaurant_id = ? ORDER BY rating DESC, price ASC",
+    [restaurant.id]
+  );
 
   const cleanDesc = sanitizeUntrustedText(restaurant.description);
   const queryLower = options.query?.trim().toLowerCase() ?? "";
@@ -320,7 +343,9 @@ export function getMenu(
       user.lat,
       user.lng
     );
-    if (!safety.diet_allowed || !safety.allergen_safe || !safety.dish_available) blockedCount++;
+    if (!safety.diet_allowed || !safety.allergen_safe || !safety.dish_available) {
+      blockedCount++;
+    }
     return {
       ...d,
       restaurant_name: restaurant.name,
@@ -334,7 +359,9 @@ export function getMenu(
   });
 
   const filtered = allDishViews.filter((d) => {
-    if (options.safe_only && (!d.diet_allowed || !d.allergen_safe || d.is_available === false)) return false;
+    if (options.safe_only && (!d.diet_allowed || !d.allergen_safe || d.is_available === false)) {
+      return false;
+    }
     if (options.veg_only && d.veg_type !== "veg") return false;
     if (options.jain_only && !(d.veg_type === "veg" && d.jain_friendly)) return false;
     if (options.available_only && d.is_available === false) return false;
@@ -417,7 +444,7 @@ export function getMenu(
 /**
  * Search safe dishes across the user's city (helper used by Genie agent & suggestion engine).
  */
-export function searchSafeDishes(
+export async function searchSafeDishes(
   user: UserProfile,
   options: {
     city?: string;
@@ -434,24 +461,25 @@ export function searchSafeDishes(
     limit?: number;
     include_unsafe?: boolean;
   } = {}
-): DishView[] {
-  const db = getDb();
+): Promise<DishView[]> {
+  const db = await getDb();
   const city = options.city ? normalizeCity(options.city) ?? options.city : user.city;
-  const rows = db
-    .prepare(
-      `SELECT d.*, r.name AS r_name, r.cuisine AS r_cuisine, r.is_open AS r_is_open, r.lat AS r_lat, r.lng AS r_lng, r.rating AS r_rating
-       FROM dishes d
-       JOIN restaurants r ON r.id = d.restaurant_id
-       WHERE LOWER(r.city) = LOWER(?)`
-    )
-    .all(city) as unknown as (DishRow & {
-    r_name: string;
-    r_cuisine: string;
-    r_is_open: number;
-    r_lat: number;
-    r_lng: number;
-    r_rating: number;
-  })[];
+  const rows = await db.queryAll<
+    DishRow & {
+      r_name: string;
+      r_cuisine: string;
+      r_is_open: number;
+      r_lat: number;
+      r_lng: number;
+      r_rating: number;
+    }
+  >(
+    `SELECT d.*, r.name AS r_name, r.cuisine AS r_cuisine, r.is_open AS r_is_open, r.lat AS r_lat, r.lng AS r_lng, r.rating AS r_rating
+     FROM dishes d
+     JOIN restaurants r ON r.id = d.restaurant_id
+     WHERE LOWER(r.city) = LOWER(?)`,
+    [city]
+  );
 
   const effectiveUser = {
     diet: user.diet,
@@ -509,8 +537,8 @@ export function searchSafeDishes(
 
     const eta = calculateEtaMinutes(
       d.prep_minutes,
-      row.r_lat,
-      row.r_lng,
+      Number(row.r_lat),
+      Number(row.r_lng),
       user.lat,
       user.lng
     );
@@ -542,10 +570,10 @@ export function searchSafeDishes(
   return matches.slice(0, options.limit ?? 15);
 }
 
-export function getCuisines(): string[] {
-  const db = getDb();
-  const rows = db
-    .prepare("SELECT DISTINCT cuisine FROM restaurants ORDER BY cuisine ASC")
-    .all() as unknown as { cuisine: string }[];
+export async function getCuisines(): Promise<string[]> {
+  const db = await getDb();
+  const rows = await db.queryAll<{ cuisine: string }>(
+    "SELECT DISTINCT cuisine FROM restaurants ORDER BY cuisine ASC"
+  );
   return rows.map((r) => r.cuisine);
 }

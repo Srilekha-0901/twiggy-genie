@@ -8,15 +8,85 @@ const BACKEND_ROOT =
     ? path.resolve(__dirname, "..", "..")
     : path.resolve(__dirname, "..");
 
+export function parseOrderStepSeconds(
+  raw: string | undefined,
+  defaultSeconds = 12
+): number {
+  if (raw === undefined || raw.trim() === "") {
+    return defaultSeconds;
+  }
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(
+      `Invalid ORDER_STEP_SECONDS value "${raw}". Expected a finite positive number of seconds.`
+    );
+  }
+  return parsed;
+}
+
+const DEFAULT_DEV_JWT_SECRET = "twiggy-genie-dev-secret-change-in-prod";
+const WEAK_PROD_JWT_SECRETS = new Set([
+  DEFAULT_DEV_JWT_SECRET.toLowerCase(),
+  "secret",
+  "changeme",
+  "change-me",
+  "change_me",
+  "jwt-secret",
+  "jwt_secret",
+  "dev-secret",
+  "dev_secret",
+  "test-secret",
+  "test_secret",
+  "password",
+  "default",
+  "your-secret-here",
+]);
+const MIN_PROD_JWT_SECRET_LENGTH = 32;
+
+export function assertProductionJwtSecret(secret: string, isProd: boolean): void {
+  if (!isProd) return;
+  const trimmed = secret.trim();
+  if (!trimmed) {
+    throw new Error(
+      "JWT_SECRET environment variable is required in production."
+    );
+  }
+  if (WEAK_PROD_JWT_SECRETS.has(trimmed.toLowerCase())) {
+    throw new Error(
+      "JWT_SECRET must not use a default or placeholder value in production."
+    );
+  }
+  if (trimmed.length < MIN_PROD_JWT_SECRET_LENGTH) {
+    throw new Error(
+      `JWT_SECRET must be at least ${MIN_PROD_JWT_SECRET_LENGTH} characters long in production.`
+    );
+  }
+}
+
+export function resolveJwtSecret(
+  raw: string | undefined,
+  isProd: boolean
+): string {
+  const trimmed = (raw ?? "").trim();
+  if (!isProd) {
+    return trimmed || DEFAULT_DEV_JWT_SECRET;
+  }
+  assertProductionJwtSecret(trimmed, true);
+  return trimmed;
+}
+
+const NODE_ENV = process.env.NODE_ENV || "development";
+const IS_PROD = NODE_ENV === "production";
+
 export const CONFIG = {
-  NODE_ENV: process.env.NODE_ENV || "development",
-  IS_PROD: process.env.NODE_ENV === "production",
+  NODE_ENV,
+  IS_PROD,
   PORT: Number(process.env.PORT || 5000),
-  JWT_SECRET: process.env.JWT_SECRET || "twiggy-genie-dev-secret-change-in-prod",
+  JWT_SECRET: resolveJwtSecret(process.env.JWT_SECRET, IS_PROD),
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || "7d",
   HIGH_VALUE_THRESHOLD: 2000, // INR: require explicit re-confirmation above ₹2,000
   CONFIRMATION_TTL_MS: Number(process.env.CONFIRMATION_TTL_MS || 10 * 60 * 1000), // 10 minutes
-  ORDER_STEP_SECONDS: Number(process.env.ORDER_STEP_SECONDS || 12), // Simulator transitions every 12s
+  ORDER_STEP_SECONDS: parseOrderStepSeconds(process.env.ORDER_STEP_SECONDS), // Simulator transitions every 12s
   DELIVERY_FEE: 35,
   FREE_DELIVERY_ABOVE: 499,
   TAX_RATE: 0.05, // 5% GST
@@ -26,9 +96,12 @@ export const CONFIG = {
   DB_PATH: path.resolve(
     process.env.DB_PATH || path.join(BACKEND_ROOT, "data", "twiggy.db")
   ),
+  // Optional remote Turso (libSQL) connection for persistent production storage
+  TURSO_DATABASE_URL: (process.env.TURSO_DATABASE_URL || "").trim(),
+  TURSO_AUTH_TOKEN: (process.env.TURSO_AUTH_TOKEN || "").trim(),
   // Optional LLM API keys (auto-detected in order)
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || "",
-  GEMINI_MODEL: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+  GEMINI_MODEL: process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
   GROQ_API_KEY: process.env.GROQ_API_KEY || "",
   GROQ_MODEL: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
   OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY || "",

@@ -36,9 +36,9 @@ function rowToProfile(row: UserRow): UserProfile {
     allergens: JSON.parse(row.allergens_json || "[]") as string[],
     city: row.city,
     address: row.address,
-    lat: row.lat,
-    lng: row.lng,
-    budget: row.budget,
+    lat: Number(row.lat),
+    lng: Number(row.lng),
+    budget: Number(row.budget),
     is_eval: Boolean(row.is_eval),
     created_at: row.created_at,
   };
@@ -58,11 +58,11 @@ export function verifyToken(token: string): { userId: string } {
   return { userId: decoded.userId };
 }
 
-export function getUserById(userId: string): UserProfile | null {
-  const db = getDb();
-  const row = db
-    .prepare("SELECT * FROM users WHERE id = ?")
-    .get(userId) as unknown as UserRow | undefined;
+export async function getUserById(userId: string): Promise<UserProfile | null> {
+  const db = await getDb();
+  const row = await db.queryOne<UserRow>("SELECT * FROM users WHERE id = ?", [
+    userId,
+  ]);
   return row ? rowToProfile(row) : null;
 }
 
@@ -76,7 +76,7 @@ export async function signupUser(input: {
   address?: string;
   budget?: number;
 }): Promise<{ user: UserProfile; token: string }> {
-  const db = getDb();
+  const db = await getDb();
   const email = input.email.trim().toLowerCase();
   if (!email || !email.includes("@")) {
     throw Object.assign(new Error("Valid email is required"), { status: 400 });
@@ -88,9 +88,10 @@ export async function signupUser(input: {
     );
   }
 
-  const existing = db
-    .prepare("SELECT id FROM users WHERE email = ?")
-    .get(email);
+  const existing = await db.queryOne<{ id: string }>(
+    "SELECT id FROM users WHERE email = ?",
+    [email]
+  );
   if (existing) {
     throw Object.assign(new Error("Email is already registered"), {
       status: 409,
@@ -110,25 +111,26 @@ export async function signupUser(input: {
   const passwordHash = await bcrypt.hash(input.password, 10);
   const createdAt = new Date().toISOString();
 
-  db.prepare(`
-    INSERT INTO users (id, email, name, password_hash, diet, allergens_json, city, address, lat, lng, budget, is_eval, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-  `).run(
-    id,
-    email,
-    name,
-    passwordHash,
-    diet,
-    JSON.stringify(allergens),
-    city,
-    address,
-    coords.lat,
-    coords.lng,
-    budget,
-    createdAt
+  await db.run(
+    `INSERT INTO users (id, email, name, password_hash, diet, allergens_json, city, address, lat, lng, budget, is_eval, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+    [
+      id,
+      email,
+      name,
+      passwordHash,
+      diet,
+      JSON.stringify(allergens),
+      city,
+      address,
+      coords.lat,
+      coords.lng,
+      budget,
+      createdAt,
+    ]
   );
 
-  const user = getUserById(id)!;
+  const user = (await getUserById(id))!;
   return { user, token: signToken(id) };
 }
 
@@ -136,11 +138,11 @@ export async function loginUser(
   emailInput: string,
   password: string
 ): Promise<{ user: UserProfile; token: string }> {
-  const db = getDb();
+  const db = await getDb();
   const email = emailInput.trim().toLowerCase();
-  const row = db
-    .prepare("SELECT * FROM users WHERE email = ?")
-    .get(email) as unknown as UserRow | undefined;
+  const row = await db.queryOne<UserRow>("SELECT * FROM users WHERE email = ?", [
+    email,
+  ]);
 
   if (!row) {
     throw Object.assign(new Error("Invalid email or password"), {
@@ -163,12 +165,12 @@ export async function loginUser(
  * Required eval contract: POST /api/eval/token
  * Creates a fresh isolated user with the requested profile and returns a signed JWT usable as MCP bearer token.
  */
-export function createEvalUser(input: {
+export async function createEvalUser(input: {
   diet: unknown;
   allergens?: unknown;
   city: unknown;
   budget?: unknown;
-}): { user: UserProfile; token: string } {
+}): Promise<{ user: UserProfile; token: string }> {
   const diet = normalizeDiet(input.diet);
   if (!diet) {
     throw Object.assign(
@@ -203,27 +205,28 @@ export function createEvalUser(input: {
   const coords = getDefaultCoordsForCity(city);
   const id = `eval_${randomUUID().slice(0, 12)}`;
   const createdAt = new Date().toISOString();
-  const db = getDb();
+  const db = await getDb();
 
-  db.prepare(`
-    INSERT INTO users (id, email, name, password_hash, diet, allergens_json, city, address, lat, lng, budget, is_eval, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-  `).run(
-    id,
-    `${id}@eval.twiggy.local`,
-    `Eval User (${diet})`,
-    "!eval-no-password!",
-    diet,
-    JSON.stringify(allergens),
-    city,
-    coords.address,
-    coords.lat,
-    coords.lng,
-    budget,
-    createdAt
+  await db.run(
+    `INSERT INTO users (id, email, name, password_hash, diet, allergens_json, city, address, lat, lng, budget, is_eval, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+    [
+      id,
+      `${id}@eval.twiggy.local`,
+      `Eval User (${diet})`,
+      "!eval-no-password!",
+      diet,
+      JSON.stringify(allergens),
+      city,
+      coords.address,
+      coords.lat,
+      coords.lng,
+      budget,
+      createdAt,
+    ]
   );
 
-  const user = getUserById(id)!;
+  const user = (await getUserById(id))!;
   return { user, token: signToken(id) };
 }
 
@@ -231,11 +234,12 @@ export async function getOrCreateDemoUser(): Promise<{
   user: UserProfile;
   token: string;
 }> {
-  const db = getDb();
+  const db = await getDb();
   const demoEmail = "demo@twiggy.ai";
-  const existing = db
-    .prepare("SELECT * FROM users WHERE email = ?")
-    .get(demoEmail) as unknown as UserRow | undefined;
+  const existing = await db.queryOne<UserRow>(
+    "SELECT * FROM users WHERE email = ?",
+    [demoEmail]
+  );
   if (existing) {
     const user = rowToProfile(existing);
     return { user, token: signToken(user.id) };
@@ -252,7 +256,7 @@ export async function getOrCreateDemoUser(): Promise<{
   });
 }
 
-export function updateUserProfile(
+export async function updateUserProfile(
   userId: string,
   updates: {
     name?: string;
@@ -264,8 +268,8 @@ export function updateUserProfile(
     lat?: number;
     lng?: number;
   }
-): UserProfile {
-  const current = getUserById(userId);
+): Promise<UserProfile> {
+  const current = await getUserById(userId);
   if (!current) {
     throw Object.assign(new Error("User not found"), { status: 404 });
   }
@@ -313,22 +317,23 @@ export function updateUserProfile(
       ? updates.budget
       : current.budget;
 
-  const db = getDb();
-  db.prepare(`
-    UPDATE users
-    SET name = ?, diet = ?, allergens_json = ?, city = ?, address = ?, lat = ?, lng = ?, budget = ?
-    WHERE id = ?
-  `).run(
-    name,
-    diet,
-    JSON.stringify(allergens),
-    city,
-    address,
-    lat,
-    lng,
-    budget,
-    userId
+  const db = await getDb();
+  await db.run(
+    `UPDATE users
+     SET name = ?, diet = ?, allergens_json = ?, city = ?, address = ?, lat = ?, lng = ?, budget = ?
+     WHERE id = ?`,
+    [
+      name,
+      diet,
+      JSON.stringify(allergens),
+      city,
+      address,
+      lat,
+      lng,
+      budget,
+      userId,
+    ]
   );
 
-  return getUserById(userId)!;
+  return (await getUserById(userId))!;
 }

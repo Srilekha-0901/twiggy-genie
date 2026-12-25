@@ -1,16 +1,23 @@
 import { CONFIG } from "../config";
 import { TOOL_DEFINITIONS } from "../mcp/tools";
 
+export interface LlmToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  thoughtSignature?: string;
+}
+
 export interface LlmMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string;
   tool_call_id?: string;
-  tool_calls?: { id: string; name: string; args: Record<string, unknown> }[];
+  tool_calls?: LlmToolCall[];
 }
 
 export interface LlmTurnResult {
   text: string;
-  toolCalls: { id: string; name: string; args: Record<string, unknown> }[];
+  toolCalls: LlmToolCall[];
   inputTokens: number;
   outputTokens: number;
   costUsd: number;
@@ -175,7 +182,14 @@ export function buildGeminiContents(
       const parts: Array<Record<string, unknown>> = [];
       if (m.content) parts.push({ text: m.content });
       for (const tc of m.tool_calls ?? []) {
-        parts.push({ functionCall: { name: tc.name, args: tc.args } });
+        const part: Record<string, unknown> = {
+          functionCall: { name: tc.name, args: tc.args },
+        };
+        // Gemini 3.x requires echoing thoughtSignature verbatim on the Part containing functionCall.
+        if (typeof tc.thoughtSignature === "string" && tc.thoughtSignature.length > 0) {
+          part.thoughtSignature = tc.thoughtSignature;
+        }
+        parts.push(part);
       }
       if (parts.length > 0) contents.push({ role: "model", parts });
     } else if (m.role === "tool") {
@@ -205,7 +219,24 @@ export function buildGeminiContents(
     }
   }
 
-  return contents;
+  // Gemini v1beta requires the first turn to be role "user" and alternating user/model turns.
+  while (contents.length > 0 && contents[0]!.role !== "user") {
+    contents.shift();
+  }
+
+  const normalized: Array<Record<string, unknown>> = [];
+  for (const entry of contents) {
+    const prev = normalized[normalized.length - 1];
+    if (prev && prev.role === entry.role) {
+      const prevParts = Array.isArray(prev.parts) ? prev.parts : [];
+      const curParts = Array.isArray(entry.parts) ? entry.parts : [];
+      prev.parts = [...prevParts, ...curParts];
+    } else {
+      normalized.push(entry);
+    }
+  }
+
+  return normalized;
 }
 
 export async function callOpenAiCompatible(
@@ -318,14 +349,23 @@ export async function callGemini(
   const systemMsg = messages.find((m) => m.role === "system")?.content ?? "";
   const contents = buildGeminiContents(messages);
 
-  const functionDeclarations = TOOL_DEFINITIONS.map((t) => ({
-    name: t.name,
-    description: t.description,
-    parameters: t.jsonParameters,
-  }));
+  const functionDeclarations = TOOL_DEFINITIONS.map((t) => {
+    const props = (t.jsonParameters as { properties?: Record<string, unknown> })?.properties;
+    const hasProps = props && Object.keys(props).length > 0;
+    return hasProps
+      ? {
+          name: t.name,
+          description: t.description,
+          parameters: t.jsonParameters,
+        }
+      : {
+          name: t.name,
+          description: t.description,
+        };
+  });
 
   // API key sent securely in x-goog-api-key header (never in URL query string)
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   const resp = await fetchWithTimeoutAndRetry(
     url,
     {
@@ -346,30 +386,64 @@ export async function callGemini(
     options
   );
 
-  const data = (await resp.json()) as {
+  const rawText = await resp.text();
+  let data: {
     candidates?: {
       content?: {
         parts?: {
           text?: string;
-          functionCall?: { name: string; args?: Record<string, unknown> };
+          thoughtSignature?: string;
+          thought_signature?: string;
+          functionCall?: {
+            name: string;
+            args?: Record<string, unknown>;
+            thoughtSignature?: string;
+            thought_signature?: string;
+          };
         }[];
       };
+      finishReason?: string;
     }[];
+    promptFeedback?: { blockReason?: string };
     usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
   };
+  try {
+    data = JSON.parse(rawText) as typeof data;
+  } catch {
+    throw new Error(
+      `Gemini returned malformed JSON response: ${redactSecret(rawText.slice(0, 160), apiKey)}`
+    );
+  }
+
+  if (!Array.isArray(data?.candidates) || data.candidates.length === 0) {
+    const blockReason = data?.promptFeedback?.blockReason;
+    if (blockReason) {
+      throw new Error(`Gemini blocked the prompt (${blockReason})`);
+    }
+    throw new Error("Gemini returned an empty response with no candidates");
+  }
 
   const parts = data.candidates?.[0]?.content?.parts ?? [];
   const textParts: string[] = [];
-  const toolCalls: { id: string; name: string; args: Record<string, unknown> }[] = [];
+  const toolCalls: LlmToolCall[] = [];
 
   for (const p of parts) {
     if (p.text) textParts.push(p.text);
     if (p.functionCall?.name) {
-      toolCalls.push({
+      const signature =
+        p.thoughtSignature ??
+        p.thought_signature ??
+        p.functionCall.thoughtSignature ??
+        p.functionCall.thought_signature;
+      const toolCall: LlmToolCall = {
         id: p.functionCall.name,
         name: p.functionCall.name,
         args: p.functionCall.args ?? {},
-      });
+      };
+      if (typeof signature === "string" && signature.length > 0) {
+        toolCall.thoughtSignature = signature;
+      }
+      toolCalls.push(toolCall);
     }
   }
 
